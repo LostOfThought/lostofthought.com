@@ -43,6 +43,21 @@
       z-index: -1;
     }
 
+    #glyph-layer {
+      position: fixed;
+      left: 0;
+      top: 0;
+      pointer-events: none;
+      image-rendering: pixelated;
+      z-index: 1;
+    }
+
+    .glitch-slot {
+      visibility: hidden;
+      pointer-events: none;
+      user-select: none;
+    }
+
     #content {
       contain: layout style;
     }
@@ -141,7 +156,7 @@
         padding: 2rem;
       }
 
-      #noise, #content {
+      #noise, #glyph-layer, #content {
         display: none !important;
       }
 
@@ -156,6 +171,7 @@
 </head>
 <body>
   <canvas id="noise" aria-hidden="true"></canvas>
+  <canvas id="glyph-layer" aria-hidden="true"></canvas>
   <main id="content">
     <h1 id="title" class="glitch">Welcome to<br>lostofthought.com</h1>
     <h2 id="subtitle" class="glitch">Are you lost?</h2>
@@ -252,6 +268,11 @@
       const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
 
       let canvas = document.getElementById('noise');
+      const glyphLayer = document.getElementById('glyph-layer');
+      const glyphLayerCtx = glyphLayer ? glyphLayer.getContext('2d', { willReadFrequently: true }) : null;
+      let glyphLayerX = 0;
+      let glyphLayerY = 0;
+      let glyphLayerDirty = false;
       const content = document.getElementById('content');
       const printDump = document.getElementById('print-dump');
       const faviconLink = document.getElementById('favicon');
@@ -265,8 +286,10 @@
         ? Math.max(0, Math.min(1, parseFloat(rotParamRaw)))
         : 0;
       const rotFloor = faultParam ? Math.max(rotFloorBase, 0.85) : rotFloorBase;
+      const motionParam = (urlParams.get('motion') || '').toLowerCase();
+      const forceMotion = motionParam === '1' || motionParam === 'true' || motionParam === 'on';
       const reducedMotionMQ = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
-      let reducedMotion = !!(reducedMotionMQ && reducedMotionMQ.matches);
+      let reducedMotion = !forceMotion && !!(reducedMotionMQ && reducedMotionMQ.matches);
 
       // Smooth 0 -> 1 decay curve over ~3.5 minutes of active visible dwell (gentle tame opening)
       let curRot = rotFloor;
@@ -2861,8 +2884,8 @@
       let pointerX = -9999;
       let pointerY = -9999;
 
-      // Lazy 128x128 sfc32 noise tile for chunky pow-2 glyph overlays (4x avg)
-      const GLYPH_TILE = 128;
+      // Lazy 64x64 pure-CPU sfc32 noise tile for chunky pow-2 glyph overlays (4x avg; 4x fewer pixels than 128x128)
+      const GLYPH_TILE = 64;
       const MAX_CANVAS_GLYPHS = 96;
       let glyphTile = null;
       let glyphTileCtx = null;
@@ -2874,7 +2897,7 @@
         if (glyphTile) return true;
         const c = document.createElement('canvas');
         c.width = c.height = GLYPH_TILE;
-        const ctx = c.getContext('2d');
+        const ctx = c.getContext('2d', { willReadFrequently: true });
         if (!ctx) return false;
         glyphTile = c;
         glyphTileCtx = ctx;
@@ -2889,6 +2912,36 @@
           gc = (((gc << 21) | (gc >>> 11)) + t) | 0;
         }
         return true;
+      }
+
+      // Bake CSS emoji filters once per glyph mutation instead of running per-frame GPU filter passes
+      function bakeEmojiFilter(data, effect) {
+        for (let i = 0; i < data.length; i += 4) {
+          if (data[i + 3] === 0) continue;
+          let r = data[i];
+          let g = data[i + 1];
+          let b = data[i + 2];
+          if (effect === 3) {
+            r = g = b = 0;
+          } else {
+            const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            if (effect === 1) {
+              const v = Math.max(0, Math.min(255, (((255 - lum) - 127.5) * 1.8 + 127.5) * 0.55));
+              r = g = b = v;
+            } else if (effect === 2) {
+              r = Math.max(0, Math.min(255, (((lum + (r - lum) * 0.1) - 127.5) * 1.6 + 127.5) * 0.40));
+              g = Math.max(0, Math.min(255, (((lum + (g - lum) * 0.1) - 127.5) * 1.6 + 127.5) * 0.40));
+              b = Math.max(0, Math.min(255, (((lum + (b - lum) * 0.1) - 127.5) * 1.6 + 127.5) * 0.40));
+            } else {
+              r = Math.max(0, Math.min(255, (((lum + (r - lum) * 0.28) - 127.5) * 1.35 + 127.5) * 0.55));
+              g = Math.max(0, Math.min(255, (((lum + (g - lum) * 0.28) - 127.5) * 1.35 + 127.5) * 0.55));
+              b = Math.max(0, Math.min(255, (((lum + (b - lum) * 0.28) - 127.5) * 1.35 + 127.5) * 0.55));
+            }
+          }
+          data[i] = r;
+          data[i + 1] = g;
+          data[i + 2] = b;
+        }
       }
 
       function pickBlockSize() {
@@ -2920,11 +2973,11 @@
       }
 
       function applyScatter(item, rot) {
-        const { glyph, glyphCtx, cleanPixels, opaqueIdx, scatterData, scatterPixels, scatter } = item;
+        const { glyph, glyphCtx, cleanPixels, opaqueIdx, opaqueCount, scatterData, scatterPixels, scatter } = item;
         const w = glyph.width;
         const h = glyph.height;
 
-        if (!scatter || !opaqueIdx.length) {
+        if (!scatter || !opaqueCount) {
           scatterPixels.set(cleanPixels);
           // Composite stale old-glyph blocks that haven't been invalidated yet
           if (item.staleBlocks && item.staleBlocks.length) {
@@ -3009,7 +3062,7 @@
         }
 
         // Pass 2: chunky 2D pow-2 (2x2 / 4x4 / 8x8) block hops + cross-glyph atlas bleed
-        const nOpaque = opaqueIdx.length;
+        const nOpaque = opaqueCount;
         for (let b = 0; b < blockHops; b++) {
           const t = (la + lb + ld) | 0;
           ld = (ld + 1) | 0;
@@ -3038,8 +3091,8 @@
           let dSx = sx;
           let dSy = sy;
           let detachedSelf = true;
-          if (donor !== item && donor.opaqueIdx && donor.opaqueIdx.length && dw > size && dh > size) {
-            const dIdx = donor.opaqueIdx[((lc >>> 4) & 0x7fffffff) % donor.opaqueIdx.length];
+          if (donor !== item && donor.opaqueIdx && donor.opaqueCount > 0 && dw > size && dh > size) {
+            const dIdx = donor.opaqueIdx[((lc >>> 4) & 0x7fffffff) % donor.opaqueCount];
             dSx = Math.max(0, Math.min(dw - size, (dIdx % dw) - (size >> 1)));
             dSy = Math.max(0, Math.min(dh - size, ((dIdx / dw) | 0) - (size >> 1)));
             srcBuf = donor.cleanPixels;
@@ -3110,7 +3163,7 @@
       }
 
       function captureStaleBlocks(item) {
-        if (!item.opaqueIdx || !item.opaqueIdx.length) return;
+        if (!item.opaqueIdx || !item.opaqueCount) return;
         const w = item.glyph.width;
         const h = item.glyph.height;
         const blocks = [];
@@ -3118,7 +3171,7 @@
         for (let i = 0; i < count; i++) {
           const size = Math.random() < 0.6 ? 4 : 8;
           if (w <= size || h <= size) continue;
-          const idx = pick(item.opaqueIdx);
+          const idx = item.opaqueIdx[Math.floor(Math.random() * item.opaqueCount)];
           const x = Math.max(0, Math.min(w - size, (idx % w) - (size >> 1)));
           const y = Math.max(0, Math.min(h - size, ((idx / w) | 0) - (size >> 1)));
           const pixels = new Uint32Array(size * size);
@@ -3157,19 +3210,19 @@
           }
         }
         const snap = glyphCtx.getImageData(0, 0, glyph.width, glyph.height);
+        if (kind === 'emoji') {
+          bakeEmojiFilter(snap.data, effect);
+          glyphCtx.putImageData(snap, 0, 0);
+        }
         const src = new Uint32Array(snap.data.buffer);
         item.cleanPixels.set(src);
         item.eroded = 0;
         const w = glyph.width;
         const h = glyph.height;
-        let count = 0;
-        for (let i = 0; i < src.length; i++) {
-          if ((src[i] >>> 24) >= 128) count++;
-        }
-        const opaque = new Uint32Array(count);
-        const oxArr = new Uint16Array(count);
-        const oyArr = new Uint16Array(count);
-        const ablN = new Float32Array(count);
+        const opaque = item.opaqueIdx;
+        const oxArr = item.opaqueX;
+        const oyArr = item.opaqueY;
+        const ablN = item.ablateNoise;
         let k = 0;
         for (let y = 0; y < h; y++) {
           const row = y * w;
@@ -3186,10 +3239,7 @@
             }
           }
         }
-        item.opaqueIdx = opaque;
-        item.opaqueX = oxArr;
-        item.opaqueY = oyArr;
-        item.ablateNoise = ablN;
+        item.opaqueCount = k;
         if (item.scatter || (item.staleBlocks && item.staleBlocks.length)) {
           applyScatter(item, 0);
         }
@@ -3211,11 +3261,11 @@
       }
 
       function drawGlyphNoise(item) {
-        const { ctx, el, glyph, block, kind, effect, ablate } = item;
-        const w = el.width;
-        const h = el.height;
+        const { ctx, display, glyph, block, kind, effect, ablate } = item;
+        const w = display.width;
+        const h = display.height;
 
-        if (ablate > 0.015 && item.ablateData && item.opaqueIdx && item.opaqueIdx.length) {
+        if (ablate > 0.015 && item.ablateData && item.opaqueIdx && item.opaqueCount > 0) {
           const src = (item.scatter > 0 || (item.staleBlocks && item.staleBlocks.length))
             ? item.scatterPixels
             : item.cleanPixels;
@@ -3229,11 +3279,12 @@
           const oxArr = item.opaqueX;
           const oyArr = item.opaqueY;
           const noiseArr = item.ablateNoise;
+          const nOpaque = item.opaqueCount;
           const invW = 1 / Math.max(1, w);
           const invH = 1 / Math.max(1, h);
           const maxDrift = Math.min(14, Math.max(6, Math.min(w, h) * 0.24));
 
-          for (let k = 0; k < opaque.length; k++) {
+          for (let k = 0; k < nOpaque; k++) {
             const idx = opaque[k];
             const px = src[idx];
             const a = px >>> 24;
@@ -3294,6 +3345,7 @@
           ctx.globalAlpha = (kind === 'emoji' ? 0.5 : 0.35) * rotTex + ablate * 0.06;
           ctx.drawImage(glyphTile, sx, sy, sw, sh, 0, 0, dw, dh);
         }
+        glyphLayerDirty = true;
       }
 
       function drawSegmentNoise(seg) {
@@ -3498,7 +3550,7 @@
           if (width <= 0) return;
           item.rect = { left: r.left, top: r.top, width, height };
 
-          if (canCanvas && canvasGlitches.length < MAX_CANVAS_GLYPHS && height > 0) {
+          if (canCanvas && glyphLayerCtx && canvasGlitches.length < MAX_CANVAS_GLYPHS && height > 0) {
             const isEmoji = item.kind === 'emoji';
             const w = isEmoji
               ? Math.max(1, Math.ceil(width) + emojiPad * 2)
@@ -3507,27 +3559,17 @@
               ? Math.max(1, Math.ceil(height) + emojiPad * 2)
               : textH;
             const display = document.createElement('canvas');
-            const ctx = display.getContext('2d');
+            const ctx = display.getContext('2d', { willReadFrequently: true });
             const glyph = document.createElement('canvas');
             const glyphCtx = glyph.getContext('2d', { willReadFrequently: true });
             if (ctx && glyphCtx) {
               display.width = glyph.width = w;
               display.height = glyph.height = h;
               ctx.imageSmoothingEnabled = false;
-              display.className = isEmoji ? 'glitch-char glitch-emoji' : 'glitch-char';
-              if (isEmoji) {
-                display.style.width = `${w / fontSize}em`;
-                display.style.height = `${h / fontSize}em`;
-                display.style.margin = `${-emojiPad / fontSize}em`;
-              } else {
-                display.style.width = `${w / fontSize}em`;
-                display.style.height = `${h / fontSize}em`;
-                display.style.margin = `${-vPad / fontSize}em ${-textPad / fontSize}em`;
-                display.style.verticalAlign = textValign;
-              }
-              display.setAttribute('aria-hidden', 'true');
-              item.el.replaceWith(display);
-              item.el = display;
+              item.el.style.width = `${width / fontSize}em`;
+              item.el.classList.add('glitch-slot');
+              item.el.setAttribute('aria-hidden', 'true');
+              item.display = display;
               item.ctx = ctx;
               item.glyph = glyph;
               item.glyphCtx = glyphCtx;
@@ -3535,7 +3577,13 @@
               item.padY = isEmoji ? emojiPad : vPad;
               item.baseW = w;
               item.baseH = h;
-              item.cleanPixels = new Uint32Array(w * h);
+              const nPix = w * h;
+              item.cleanPixels = new Uint32Array(nPix);
+              item.opaqueIdx = new Uint32Array(nPix);
+              item.opaqueX = new Uint16Array(nPix);
+              item.opaqueY = new Uint16Array(nPix);
+              item.ablateNoise = new Float32Array(nPix);
+              item.opaqueCount = 0;
               item.scatterData = glyphCtx.createImageData(w, h);
               item.scatterPixels = new Uint32Array(item.scatterData.data.buffer);
               item.ablateData = ctx.createImageData(w, h);
@@ -3548,6 +3596,13 @@
               item.tileScrollY = 0;
               item.dragX = 0;
               item.dragY = 0;
+              item.tx = 0;
+              item.ty = 0;
+              item.lastQx = 0;
+              item.lastQy = 0;
+              item.lastFlip = 0;
+              item.layerX = 0;
+              item.layerY = 0;
               item.lastAblateDraw = -Infinity;
               item.font = font;
               item.fallbackFont = fallbackFont;
@@ -3574,25 +3629,96 @@
         });
       }
 
+      function layoutGlyphLayer() {
+        if (!glyphLayer || !glyphLayerCtx) return;
+        if (!canvasGlitches.length) {
+          glyphLayer.width = 1;
+          glyphLayer.height = 1;
+          glyphLayer.style.width = '1px';
+          glyphLayer.style.height = '1px';
+          glyphLayerDirty = false;
+          return;
+        }
+        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+        for (const item of canvasGlitches) {
+          if (!item.rect) continue;
+          const l = item.rect.left + (item.rect.width - item.baseW) * 0.5;
+          const t = item.rect.top + (item.rect.height - item.baseH) * 0.5;
+          if (l < minX) minX = l;
+          if (t < minY) minY = t;
+          if (l + item.baseW > maxX) maxX = l + item.baseW;
+          if (t + item.baseH > maxY) maxY = t + item.baseH;
+        }
+        if (!Number.isFinite(minX)) return;
+        const PAD = 32;
+        const vw = Math.max(1, window.innerWidth);
+        const vh = Math.max(1, window.innerHeight);
+        glyphLayerX = Math.floor(Math.max(0, minX - PAD));
+        glyphLayerY = Math.floor(Math.max(0, minY - PAD));
+        const rEdge = Math.ceil(Math.min(vw, maxX + PAD));
+        const bEdge = Math.ceil(Math.min(vh, maxY + PAD));
+        const lw = Math.max(1, rEdge - glyphLayerX);
+        const lh = Math.max(1, bEdge - glyphLayerY);
+        if (glyphLayer.width !== lw || glyphLayer.height !== lh) {
+          glyphLayer.width = lw;
+          glyphLayer.height = lh;
+          glyphLayer.style.width = `${lw}px`;
+          glyphLayer.style.height = `${lh}px`;
+          glyphLayerCtx.imageSmoothingEnabled = false;
+        }
+        glyphLayer.style.left = `${glyphLayerX}px`;
+        glyphLayer.style.top = `${glyphLayerY}px`;
+        for (const item of canvasGlitches) {
+          if (!item.rect) continue;
+          item.layerX = item.rect.left + (item.rect.width - item.baseW) * 0.5 - glyphLayerX;
+          item.layerY = item.rect.top + (item.rect.height - item.baseH) * 0.5 - glyphLayerY;
+        }
+        glyphLayerDirty = true;
+      }
+
+      function compositeGlyphLayer() {
+        if (!glyphLayerDirty || !glyphLayerCtx || !canvasGlitches.length) return;
+        glyphLayerDirty = false;
+        const g = glyphLayerCtx;
+        g.clearRect(0, 0, glyphLayer.width, glyphLayer.height);
+        for (let i = 0; i < canvasGlitches.length; i++) {
+          const item = canvasGlitches[i];
+          const dx = item.layerX + item.tx;
+          const dy = item.layerY + item.ty;
+          if (item.flip === 0) {
+            g.drawImage(item.display, Math.round(dx), Math.round(dy));
+          } else {
+            const hw = item.baseW * 0.5;
+            const hh = item.baseH * 0.5;
+            g.save();
+            g.translate(Math.round(dx + hw), Math.round(dy + hh));
+            if (item.flip === 1) g.scale(-1, 1);
+            else g.scale(1, -1);
+            g.drawImage(item.display, -hw, -hh);
+            g.restore();
+          }
+        }
+      }
+
       function refreshRects() {
         for (const item of glitchChars) {
           const r = item.el.getBoundingClientRect();
-          const offX = (item.jx || 0) + (item.dragX || 0);
-          const offY = (item.jy || 0) + (item.dragY || 0);
-          let left = r.left - offX;
-          let top = r.top - offY;
-          let width = r.width;
-          let height = r.height;
-          if (item.glyphCtx && item.baseW > 0 && item.baseH > 0) {
-            const px = item.padX * (width / item.baseW);
-            const py = item.padY * (height / item.baseH);
-            left += px;
-            top += py;
-            width = Math.max(1, width - px * 2);
-            height = Math.max(1, height - py * 2);
+          if (item.glyphCtx) {
+            if (item.rect) {
+              item.rect.left = r.left;
+              item.rect.top = r.top;
+              item.rect.width = r.width;
+              item.rect.height = r.height;
+            } else {
+              item.rect = { left: r.left, top: r.top, width: r.width, height: r.height };
+            }
+          } else {
+            const offX = (item.jx || 0) + (item.dragX || 0);
+            const offY = (item.jy || 0) + (item.dragY || 0);
+            item.rect = { left: r.left - offX, top: r.top - offY, width: r.width, height: r.height };
           }
-          item.rect = { left, top, width, height };
         }
+        layoutGlyphLayer();
       }
 
       function updatePrintDump() {
@@ -3652,6 +3778,12 @@
           splitGlitch(el);
         }
         wordSegments = wordSegments.filter((s) => s.items.length > 0);
+        layoutGlyphLayer();
+        if (canvasGlitches.length) {
+          refreshGlyphTile();
+          for (const item of canvasGlitches) drawGlyphNoise(item);
+          compositeGlyphLayer();
+        }
       }
 
       let activeScarSpace = null;
@@ -3664,6 +3796,19 @@
         item.flip = flip;
         item.jx = jx;
         item.jy = jy;
+        if (item.glyphCtx) {
+          item.tx = tx;
+          item.ty = ty;
+          const qx = Math.round(tx * 10);
+          const qy = Math.round(ty * 10);
+          if (qx !== item.lastQx || qy !== item.lastQy || flip !== item.lastFlip) {
+            item.lastQx = qx;
+            item.lastQy = qy;
+            item.lastFlip = flip;
+            glyphLayerDirty = true;
+          }
+          return;
+        }
         const hasMove = Math.abs(tx) >= 0.05 || Math.abs(ty) >= 0.05;
         let nextStr = '';
         if (hasMove) {
@@ -3700,12 +3845,12 @@
           }
           if (effect !== item.effect) {
             item.effect = effect;
-            if (item.kind === 'emoji') {
+            if (item.glyphCtx) {
+              dirtyGlyph = true;
+            } else if (item.kind === 'emoji') {
               item.el.classList.toggle('outline', effect === 1);
               item.el.classList.toggle('emoji-ink', effect === 2);
               item.el.classList.toggle('emoji-black', effect === 3);
-            } else if (item.glyphCtx) {
-              dirtyGlyph = true;
             } else {
               item.el.classList.toggle('outline', effect === 1);
             }
@@ -3904,12 +4049,12 @@
           }
           if (nextEffect !== item.effect) {
             item.effect = nextEffect;
-            if (item.kind === 'emoji') {
+            if (item.glyphCtx) {
+              dirtyGlyph = true;
+            } else if (item.kind === 'emoji') {
               item.el.classList.toggle('outline', nextEffect === 1);
               item.el.classList.toggle('emoji-ink', nextEffect === 2);
               item.el.classList.toggle('emoji-black', nextEffect === 3);
-            } else if (item.glyphCtx) {
-              dirtyGlyph = true;
             } else {
               item.el.classList.toggle('outline', nextEffect === 1);
             }
@@ -4093,20 +4238,24 @@
       }
 
       function drawCleanGlyphToDisplay(item) {
-        const { ctx, el, font, char, kind, baselineY } = item;
+        const { ctx, display, font, char, kind, baselineY } = item;
         ctx.globalCompositeOperation = 'source-over';
         ctx.globalAlpha = 1;
-        ctx.clearRect(0, 0, el.width, el.height);
+        ctx.clearRect(0, 0, display.width, display.height);
         ctx.font = font;
         ctx.textAlign = 'center';
         ctx.fillStyle = '#000';
         if (kind === 'emoji') {
           ctx.textBaseline = 'middle';
-          ctx.fillText(char, el.width / 2, el.height / 2);
+          ctx.fillText(char, display.width / 2, display.height / 2);
+          const snap = ctx.getImageData(0, 0, display.width, display.height);
+          bakeEmojiFilter(snap.data, 0);
+          ctx.putImageData(snap, 0, 0);
         } else {
           ctx.textBaseline = 'alphabetic';
-          ctx.fillText(char, el.width / 2, baselineY);
+          ctx.fillText(char, display.width / 2, baselineY);
         }
+        glyphLayerDirty = true;
       }
 
       let lastContentTransform = '';
@@ -4114,9 +4263,11 @@
 
       function snapInnocent(now) {
         if (content.style.visibility) content.style.visibility = '';
+        if (glyphLayer && glyphLayer.style.visibility) glyphLayer.style.visibility = '';
         if (lastContentTransform) {
           lastContentTransform = '';
           content.style.transform = '';
+          if (glyphLayer) glyphLayer.style.transform = '';
         }
         if (activeScarSpace) {
           activeScarSpace.classList.remove('scarred');
@@ -4138,13 +4289,14 @@
           item.driftY = 0;
           applyGlyphTransform(item, 0, 0, 0);
           if (item.glyphCtx) {
-            // Paint clean innocent char directly to display canvas without wiping cleanPixels/eroded
+            // Paint clean innocent char directly to offscreen display canvas without wiping cleanPixels/eroded
             drawCleanGlyphToDisplay(item);
           } else {
             item.textNode.data = item.char;
             item.el.classList.remove('outline', 'emoji-ink', 'emoji-black', 'font-evict');
           }
         }
+        compositeGlyphLayer();
 
         if (reducedMotion && typeof ghostState !== 'undefined' && ghostState.active) {
           ghostState.active = false;
@@ -4238,7 +4390,7 @@
 
       if (reducedMotionMQ && reducedMotionMQ.addEventListener) {
         reducedMotionMQ.addEventListener('change', (e) => {
-          reducedMotion = e.matches;
+          reducedMotion = !forceMotion && e.matches;
           if (reducedMotion) {
             snapInnocent(performance.now());
           } else {
@@ -4958,6 +5110,7 @@
             noise.setShy(true);
             noise.draw(now, true);
           }
+          compositeGlyphLayer();
           return;
         }
         const rawDtMs = lastFrameNow > 0 ? Math.max(0, now - lastFrameNow) : 16.7;
@@ -4975,12 +5128,15 @@
         if (noise) noise.setShy(shy);
         if (shy) {
           if (content.style.visibility) content.style.visibility = '';
+          if (glyphLayer && glyphLayer.style.visibility) glyphLayer.style.visibility = '';
           if (lastContentTransform) {
             lastContentTransform = '';
             content.style.transform = '';
+            if (glyphLayer) glyphLayer.style.transform = '';
           }
           stepGhost(now);
           if (noise) noise.draw(now, didResize);
+          compositeGlyphLayer();
           scheduleFrame();
           return;
         }
@@ -4994,9 +5150,13 @@
         const fault = noise ? noise.getFaultState() : null;
         const tdrPhase = fault ? fault.tdrPhase : 0;
         if (tdrPhase === 2) {
-          if (content.style.visibility !== 'hidden') content.style.visibility = 'hidden';
+          if (content.style.visibility !== 'hidden') {
+            content.style.visibility = 'hidden';
+            if (glyphLayer) glyphLayer.style.visibility = 'hidden';
+          }
         } else if (content.style.visibility === 'hidden') {
           content.style.visibility = '';
+          if (glyphLayer) glyphLayer.style.visibility = '';
         }
         let nextContentTransform = '';
         if (fault && fault.pingPong && tdrPhase === 0) {
@@ -5010,6 +5170,7 @@
         if (nextContentTransform !== lastContentTransform) {
           lastContentTransform = nextContentTransform;
           content.style.transform = nextContentTransform;
+          if (glyphLayer) glyphLayer.style.transform = nextContentTransform;
         }
 
         const busStalled = !!(noise && (noise.isBusStalled(now) || tdrPhase === 1 || tdrPhase === 2 || (fault && fault.pingPong)));
@@ -5127,6 +5288,7 @@
           }
         }
 
+        compositeGlyphLayer();
         scheduleFrame();
       }
 
