@@ -400,6 +400,7 @@
           uniform vec4 u_shearLine;
           uniform vec4 u_shearMeta;
           uniform vec4 u_wake[28];
+          uniform vec4 u_wakeBounds;
           uniform vec4 u_tdr;
           uniform vec4 u_scanFault;
           uniform vec4 u_mortonRect;
@@ -408,11 +409,14 @@
           uniform vec4 u_gddrFault;
           uniform uint u_faultSeed;
           uniform vec4 u_nanTiles[4];
+          uniform uvec4 u_counts;
+          uniform vec2 u_swellRange;
+          uniform uvec4 u_faultRates;
           uniform uint u_salt;
-          uniform float u_rot;
           uniform float u_rotVis;
           uniform float u_time;
           uniform vec2 u_res;
+          uniform vec2 u_invRes;
           uniform vec4 u_scars[8];
           uniform uvec2 u_scarMeta[8];
           uniform uvec4 u_bad[32];
@@ -437,16 +441,28 @@
             return v;
           }
 
+          // 4-lane independent SIMD Murmur3-finalized lattice hash (seamless corners, ~8x faster than 4x pcg4d)
+          vec4 vhash4(uvec4 x, uvec4 y, uint seed) {
+            uvec4 h = x * 374761393u + y * 668265263u + seed * 1442695041u;
+            h ^= h >> 16u;
+            h *= 0x85ebca6bu;
+            h ^= h >> 13u;
+            h *= 0xc2b2ae35u;
+            h ^= h >> 16u;
+            return vec4(h >> 8u) * (1.0 / 16777216.0);
+          }
+
           float ghostVNoise(vec2 p, uint seed) {
             vec2 i = floor(p);
             vec2 f = fract(p);
             vec2 u = f * f * (3.0 - 2.0 * f);
             uvec2 ui = uvec2(ivec2(i) + 1024);
-            float a = float(pcg4d(uvec4(ui,                 seed, 0x13579bdfu)).x >> 8u) * (1.0 / 16777216.0);
-            float b = float(pcg4d(uvec4(ui + uvec2(1u, 0u), seed, 0x13579bdfu)).x >> 8u) * (1.0 / 16777216.0);
-            float c = float(pcg4d(uvec4(ui + uvec2(0u, 1u), seed, 0x13579bdfu)).x >> 8u) * (1.0 / 16777216.0);
-            float d = float(pcg4d(uvec4(ui + uvec2(1u, 1u), seed, 0x13579bdfu)).x >> 8u) * (1.0 / 16777216.0);
-            return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+            vec4 h = vhash4(
+              uvec4(ui.x, ui.x + 1u, ui.x, ui.x + 1u),
+              uvec4(ui.y, ui.y, ui.y + 1u, ui.y + 1u),
+              seed
+            );
+            return mix(mix(h.x, h.y, u.x), mix(h.z, h.w, u.x), u.y);
           }
 
           float ghostFbm(vec2 p, uint seed) {
@@ -516,24 +532,34 @@
             float feather = meta.z;
 
             if (kind == 2) {
-              // Full-surface directional gradient with subtle organic wave
+              // Full-surface directional gradient with subtle organic wave (|wobble| <= 0.14)
               float proj = loc.x / max(1.0, br.z);
+              if (proj <= -1.145) return 0.0;
+              if (proj >= 1.145) return 1.0;
               float wobble = (ghostVNoise(fc * 0.0035, shSeed) - 0.5) * 0.28;
               return smoothstep(-1.0, 1.0, proj + wobble);
             }
 
             vec2 q = loc / max(vec2(1.0), br.zw);
-            float r = length(q);
-            if (r > 2.6) return 0.0;
+            float r2 = dot(q, q);
 
             if (kind == 0) {
-              // Organic blob (warped radial cloud with preserved interior)
+              // Organic blob (|warp| <= 0.275): exact squared-radius early-out before sqrt + noise
+              float lo = max(0.05, 0.82 - feather);
+              float hi = 1.04 + feather * 0.75;
+              float rMax = hi + 0.28;
+              if (r2 >= rMax * rMax) return 0.0;
+              float rMin = lo - 0.28;
+              if (rMin > 0.0 && r2 <= rMin * rMin) return 1.0;
+              float r = sqrt(r2);
               float warp = (ghostVNoise(q * 1.65 + vec2(3.7, 9.1), shSeed) - 0.5) * 0.55;
-              return 1.0 - smoothstep(max(0.05, 0.82 - feather), 1.04 + feather * 0.75, r + warp);
+              return 1.0 - smoothstep(lo, hi, r + warp);
             }
 
-            // Arbitrary irregular N-gon (3..7 sides) with randomized vertex radii
-            if (r < 0.001) return 1.0;
+            // Arbitrary irregular N-gon (3..7 sides): max vertex radius = 1.17 -> tight outer reject
+            float polyMax = 1.18 * (1.0 + feather);
+            if (r2 >= polyMax * polyMax) return 0.0;
+            if (r2 < 1e-6) return 1.0;
             int N = clamp(int(meta.y + 0.5), 3, 7);
             float ang = atan(q.y, q.x);
             if (ang < 0.0) ang += 6.2831853;
@@ -599,28 +625,30 @@
               }
             }
 
-            // 1. Session-accumulating stuck dead subpixels (hidden during camera-shy)
-            for (int i = 0; i < 32; i++) {
-              uvec4 b = u_bad[i];
-              if (b.w == 0u) break;
-              uint sz = (b.z >> 4u) & 3u;
-              if (screenP.x >= b.x && screenP.x <= b.x + sz && screenP.y == b.y) {
-                uint ci = b.z & 7u;
-                vec3 dead = ci == 0u ? vec3(0.0, 1.0, 0.0)
-                          : ci == 1u ? vec3(1.0, 0.0, 1.0)
-                          : ci == 2u ? vec3(0.0, 1.0, 1.0)
-                          : ci == 3u ? vec3(1.0)
-                          : vec3(0.0);
-                outColor = vec4(dead, 1.0);
-                return;
+            // 1. Session-accumulating stuck dead subpixels (hidden during camera-shy via u_counts.x)
+            if (u_counts.x > 0u) {
+              for (int i = 0; i < 32; i++) {
+                if (uint(i) >= u_counts.x) break;
+                uvec4 b = u_bad[i];
+                uint sz = (b.z >> 4u) & 3u;
+                if (screenP.x >= b.x && screenP.x <= b.x + sz && screenP.y == b.y) {
+                  uint ci = b.z & 7u;
+                  vec3 dead = ci == 0u ? vec3(0.0, 1.0, 0.0)
+                            : ci == 1u ? vec3(1.0, 0.0, 1.0)
+                            : ci == 2u ? vec3(0.0, 1.0, 1.0)
+                            : ci == 3u ? vec3(1.0)
+                            : vec3(0.0);
+                  outColor = vec4(dead, 1.0);
+                  return;
+                }
               }
             }
 
             // 1b. Transient shader NaN / Inf tile infection (4x4 or 8x8 sharp tiles, camera-shy gated)
-            if (u_rotVis > 0.001) {
+            if (u_rotVis > 0.001 && u_counts.z > 0u) {
               for (int i = 0; i < 4; i++) {
+                if (uint(i) >= u_counts.z) break;
                 vec4 nt = u_nanTiles[i];
-                if (nt.w < 0.5) continue;
                 if (gl_FragCoord.x >= nt.x && gl_FragCoord.x < nt.x + nt.z &&
                     gl_FragCoord.y >= nt.y && gl_FragCoord.y < nt.y + nt.z) {
                   int cm = int(nt.w + 0.5);
@@ -682,57 +710,63 @@
             uint s0 = seed0;
             uint mode = 0u;
 
-            for (int i = 0; i < 8; i++) {
-              vec4 sc = u_scars[i];
-              if (sc.z <= 0.0) continue;
-              if (gl_FragCoord.x >= sc.x && gl_FragCoord.x < sc.x + sc.z &&
-                  gl_FragCoord.y >= sc.y && gl_FragCoord.y < sc.y + sc.w) {
-                uint mask = ~((1u << u_scarMeta[i].y) - 1u);
-                p &= mask;
-                s0 = u_scarMeta[i].x;
-                inScar = true;
-                synthetic = true;
-                break;
+            if (u_counts.y > 0u) {
+              for (int i = 0; i < 8; i++) {
+                if (uint(i) >= u_counts.y) break;
+                vec4 sc = u_scars[i];
+                if (gl_FragCoord.x >= sc.x && gl_FragCoord.x < sc.x + sc.z &&
+                    gl_FragCoord.y >= sc.y && gl_FragCoord.y < sc.y + sc.w) {
+                  uint mask = ~((1u << u_scarMeta[i].y) - 1u);
+                  p &= mask;
+                  s0 = u_scarMeta[i].x;
+                  inScar = true;
+                  synthetic = true;
+                  break;
+                }
               }
             }
 
             if (!inScar && u_rotVis > 0.001) {
-              uvec2 tile = p >> 3u;
-              uint epoch = s0 >> 4u;
-              uvec4 th = pcg4d(uvec4(tile, epoch, s1 ^ 0x9e3779b9u));
-              uint stallRate = uint(u_rotVis * u_rotVis * 14.0);
-              uint loopRate = uint(smoothstep(0.12, 1.0, u_rotVis) * 6.0);
-              uint tv = th.x & 4095u;
-              if (stallRate > 0u && tv < stallRate) {
-                s0 = epoch << 4u;
-                p += (th.yz & 7u);
-                if ((th.w & 7u) == 0u) p &= ~1u;
-                synthetic = true;
-              } else if (loopRate > 0u && tv < stallRate + loopRate) {
-                s0 = (epoch << 4u) + (s0 % 3u);
-                synthetic = true;
+              uint stallRate = u_faultRates.x;
+              uint loopRate = u_faultRates.y;
+              if (stallRate + loopRate > 0u) {
+                uvec2 tile = p >> 3u;
+                uint epoch = s0 >> 4u;
+                uvec4 th = pcg4d(uvec4(tile, epoch, s1 ^ 0x9e3779b9u));
+                uint tv = th.x & 4095u;
+                if (stallRate > 0u && tv < stallRate) {
+                  s0 = epoch << 4u;
+                  p += (th.yz & 7u);
+                  if ((th.w & 7u) == 0u) p &= ~1u;
+                  synthetic = true;
+                } else if (loopRate > 0u && tv < stallRate + loopRate) {
+                  s0 = (epoch << 4u) + (s0 % 3u);
+                  synthetic = true;
+                }
               }
 
-              uint tearRate = uint(smoothstep(0.10, 1.0, u_rotVis) * 7.0);
-              uint bandY = p.y >> 2u;
-              uint bandEpoch = s0 >> 3u;
-              uvec4 bh = pcg4d(uvec4(bandY, bandEpoch, s1 ^ 0x85ebca6bu, 1u));
-              if (tearRate > 0u && (bh.x & 4095u) < tearRate && (p.y & 3u) <= (bh.z & 1u)) {
-                uint bKind = bh.y & 3u;
-                if (bKind == 0u) {
-                  p &= ~1u;
-                  p.x += (bh.z & 63u);
-                  synthetic = true;
-                } else if (bKind == 1u) {
-                  p.x |= 16u;
-                  synthetic = true;
-                } else {
-                  mode = (bh.w & 3u) + 1u;
+              uint tearRate = u_faultRates.z;
+              if (tearRate > 0u) {
+                uint bandY = p.y >> 2u;
+                uint bandEpoch = s0 >> 3u;
+                uvec4 bh = pcg4d(uvec4(bandY, bandEpoch, s1 ^ 0x85ebca6bu, 1u));
+                if ((bh.x & 4095u) < tearRate && (p.y & 3u) <= (bh.z & 1u)) {
+                  uint bKind = bh.y & 3u;
+                  if (bKind == 0u) {
+                    p &= ~1u;
+                    p.x += (bh.z & 63u);
+                    synthetic = true;
+                  } else if (bKind == 1u) {
+                    p.x |= 16u;
+                    synthetic = true;
+                  } else {
+                    mode = (bh.w & 3u) + 1u;
+                  }
                 }
               }
 
               // 2b. Display FIFO underrun: scanout FIFO starves mid-line and latches last 1-4 pixels across a burst
-              uint fifoRate = uint(smoothstep(0.14, 1.0, u_rotVis) * 9.0);
+              uint fifoRate = u_faultRates.w;
               if (fifoRate > 0u && !synthetic) {
                 uint fBandY = p.y >> 2u;
                 uint fEpoch = s0 >> 2u;
@@ -791,7 +825,6 @@
 
               p = uvec2(ip);
               int bankIdx = 0;
-              float bPhi = float(pcg4d(uvec4(p, u_salt ^ 0x3c6ef372u, 0x9e3779b9u)).x >> 8u) * (1.0 / 16777216.0);
               float localPhase = u_bankPhase[0];
               float localBoil = u_ghostBoilPhase;
               uint baseSeed = u_bankSeeds[0];
@@ -800,9 +833,8 @@
 
               // 3a. Full-surface speed gradients (kind == 2)
               for (int i = 0; i < 3; i++) {
-                if (int(u_bankMeta[i].x + 0.5) != 2) continue;
-                float secGate = smoothstep(0.06 + float(i) * 0.14, 0.28 + float(i) * 0.18, u_rot);
-                if (secGate <= 0.001) continue;
+                float secGate = u_bankMeta[i].w;
+                if (secGate <= 0.001 || int(u_bankMeta[i].x + 0.5) != 2) continue;
                 float w = evalShapeWeight(u_bankRects[i], u_bankAxes[i], u_bankMeta[i], u_bankShapeSeed[i], fc) * secGate;
                 if (w <= 0.002) continue;
                 localPhase = mix(localPhase, u_bankPhase[i + 1], w);
@@ -813,12 +845,17 @@
 
               // 3b. Chunky digital-decay blobs & polygons (kind != 2)
               for (int i = 0; i < 3; i++) {
-                if (int(u_bankMeta[i].x + 0.5) == 2) continue;
-                float secGate = smoothstep(0.06 + float(i) * 0.14, 0.28 + float(i) * 0.18, u_rot);
-                if (secGate <= 0.001) continue;
-                float spread = u_bankMeta[i].z < 0.12 ? 0.0 : 1.5;
+                float secGate = u_bankMeta[i].w;
+                if (secGate <= 0.001 || int(u_bankMeta[i].x + 0.5) == 2) continue;
+                vec4 br = u_bankRects[i];
+                float feather = u_bankMeta[i].z;
+                float rLim = (int(u_bankMeta[i].x + 0.5) == 0) ? (1.33 + feather * 0.75) : (1.19 * (1.0 + feather));
+                float maxExt = max(br.z, br.w) * rLim + 4.0;
+                vec2 bd = abs(fc - br.xy);
+                if (bd.x > maxExt || bd.y > maxExt) continue;
+                float spread = feather < 0.12 ? 0.0 : 1.5;
                 vec2 mfc = fc + mix4x4(ip, u_bankShapeSeed[i] ^ 0x3c6ef372u, spread);
-                float w = evalShapeWeight(u_bankRects[i], u_bankAxes[i], u_bankMeta[i], u_bankShapeSeed[i], mfc) * secGate;
+                float w = evalShapeWeight(br, u_bankAxes[i], u_bankMeta[i], u_bankShapeSeed[i], mfc) * secGate;
                 if (w <= 0.002) continue;
                 float gate = float(pcg4d(uvec4(p, u_bankShapeSeed[i] ^ 0x428a2f98u, s1)).x >> 8u) * (1.0 / 16777216.0);
                 if (gate < w) {
@@ -843,59 +880,70 @@
                 }
               }
 
-              // 3c. Screenshot-invisible water-wake pointer trail (continuous tapered segments, expands & dissipates)
+              // 3c. Screenshot-invisible water-wake pointer trail (CPU AABB cull + lazy noise + UB-safe Gaussian)
               float wakeW = 0.0;
-              const float WAKE_DUR = 1.45;
-              for (int i = 0; i < 28; i++) {
-                vec4 a = u_wake[i];
-                if (a.w <= 0.005) break;
-                float ageA = u_time - a.z;
-                if (ageA > WAKE_DUR + 0.12) break;
-                if (ageA < 0.0) continue;
-                bool hasSeg = false;
-                vec4 b = vec4(0.0);
-                if (i < 27) {
-                  b = u_wake[i + 1];
-                  vec2 dAB = a.xy - b.xy;
-                  hasSeg = (b.w > 0.005) && ((a.z - b.z) < 0.14) && (dot(dAB, dAB) < 176400.0);
+              if (fc.x >= u_wakeBounds.x && fc.x <= u_wakeBounds.z &&
+                  fc.y >= u_wakeBounds.y && fc.y <= u_wakeBounds.w) {
+                const float WAKE_DUR = 1.45;
+                bool hasWakeN = false;
+                float wakeN = 0.0;
+                for (int i = 0; i < 28; i++) {
+                  vec4 a = u_wake[i];
+                  if (a.w <= 0.005) break;
+                  float ageA = u_time - a.z;
+                  if (ageA > WAKE_DUR + 0.12) break;
+                  if (ageA < 0.0) continue;
+                  bool hasSeg = false;
+                  vec4 b = vec4(0.0);
+                  if (i < 27) {
+                    b = u_wake[i + 1];
+                    vec2 dAB = a.xy - b.xy;
+                    hasSeg = (b.w > 0.005) && ((a.z - b.z) < 0.14) && (dot(dAB, dAB) < 176400.0);
+                  }
+                  vec2 bMin = hasSeg ? min(a.xy, b.xy) : a.xy;
+                  vec2 bMax = hasSeg ? max(a.xy, b.xy) : a.xy;
+                  if (fc.x < bMin.x - 88.0 || fc.x > bMax.x + 88.0 || fc.y < bMin.y - 88.0 || fc.y > bMax.y + 88.0) continue;
+
+                  vec2 closest = a.xy;
+                  float birth = a.z;
+                  float energy = a.w;
+                  if (hasSeg) {
+                    vec2 ab = b.xy - a.xy;
+                    float abLen2 = dot(ab, ab);
+                    float segT = abLen2 > 0.25 ? clamp(dot(fc - a.xy, ab) / abLen2, 0.0, 1.0) : 0.0;
+                    closest = a.xy + ab * segT;
+                    birth = mix(a.z, b.z, segT);
+                    energy = mix(a.w, b.w, segT);
+                  }
+                  float age = u_time - birth;
+                  if (age < 0.0 || age > WAKE_DUR) continue;
+                  float u = age / WAKE_DUR;
+                  float r = 3.5 + (44.0 + 18.0 * energy) * pow(u, 0.72);
+                  vec2 dC = fc - closest;
+                  float maxD = r * 1.35 + 8.0;
+                  float rawDist2 = dot(dC, dC);
+                  if (rawDist2 > maxD * maxD) continue;
+                  if (!hasWakeN) {
+                    wakeN = ghostVNoise(fc * 0.045 + vec2(u_time * 0.55, -u_time * 0.42), u_salt ^ 0x510e527fu) - 0.5;
+                    hasWakeN = true;
+                  }
+                  float dist = max(0.0, sqrt(rawDist2) + wakeN * (2.5 + r * 0.14));
+                  float dNorm = dist / r;
+                  if (dNorm > 1.35) continue;
+
+                  // Fluid cross-section: starts as tiny point core, flares into expanding V-wake crests while center settles
+                  float crestPos = smoothstep(0.04, 0.72, u) * 0.76;
+                  float crestSigma = mix(0.55, 0.28, smoothstep(0.0, 0.85, u));
+                  float z = (dNorm - crestPos) / crestSigma;
+                  float crest = exp(-(z * z));
+                  float innerWash = (1.0 - smoothstep(0.0, crestPos + 0.12, dNorm)) * pow(1.0 - u, 2.6) * 0.32;
+                  float profile = max(crest, innerWash);
+
+                  float onset = smoothstep(0.0, 0.025, u);
+                  float decay = pow(1.0 - u, 2.15);
+                  float amp = onset * decay * (0.26 + 0.28 * energy);
+                  wakeW = max(wakeW, profile * amp);
                 }
-                vec2 bMin = hasSeg ? min(a.xy, b.xy) : a.xy;
-                vec2 bMax = hasSeg ? max(a.xy, b.xy) : a.xy;
-                if (fc.x < bMin.x - 88.0 || fc.x > bMax.x + 88.0 || fc.y < bMin.y - 88.0 || fc.y > bMax.y + 88.0) continue;
-
-                vec2 closest = a.xy;
-                float birth = a.z;
-                float energy = a.w;
-                if (hasSeg) {
-                  vec2 ab = b.xy - a.xy;
-                  float abLen2 = dot(ab, ab);
-                  float segT = abLen2 > 0.25 ? clamp(dot(fc - a.xy, ab) / abLen2, 0.0, 1.0) : 0.0;
-                  closest = a.xy + ab * segT;
-                  birth = mix(a.z, b.z, segT);
-                  energy = mix(a.w, b.w, segT);
-                }
-                float age = u_time - birth;
-                if (age < 0.0 || age > WAKE_DUR) continue;
-                float u = age / WAKE_DUR;
-                float r = 3.5 + (44.0 + 18.0 * energy) * pow(u, 0.72);
-                float rawDist = length(fc - closest);
-                if (rawDist > r * 1.35 + 8.0) continue;
-                float wobble = (ghostVNoise(fc * 0.045 + vec2(u_time * 0.55, -u_time * 0.42), u_salt ^ 0x510e527fu) - 0.5) * (2.5 + r * 0.14);
-                float dist = max(0.0, rawDist + wobble);
-                float dNorm = dist / r;
-                if (dNorm > 1.35) continue;
-
-                // Fluid cross-section: starts as tiny point core, flares into expanding V-wake crests while center settles
-                float crestPos = smoothstep(0.04, 0.72, u) * 0.76;
-                float crestSigma = mix(0.55, 0.28, smoothstep(0.0, 0.85, u));
-                float crest = exp(-pow((dNorm - crestPos) / crestSigma, 2.0));
-                float innerWash = (1.0 - smoothstep(0.0, crestPos + 0.12, dNorm)) * pow(1.0 - u, 2.6) * 0.32;
-                float profile = max(crest, innerWash);
-
-                float onset = smoothstep(0.0, 0.025, u);
-                float decay = pow(1.0 - u, 2.15);
-                float amp = onset * decay * (0.26 + 0.28 * energy);
-                wakeW = max(wakeW, profile * amp);
               }
               if (wakeW > 0.008) {
                 float wGate = float(pcg4d(uvec4(p, u_salt ^ 0x6a09e667u, 0xbb67ae85u)).x >> 8u) * (1.0 / 16777216.0);
@@ -908,63 +956,104 @@
                   chunkyTick = false;
                 }
               }
-              s0 = baseSeed + (chunkyTick ? uint(chunkyVal) : uint(int(floor(localPhase + bPhi))));
+              if (chunkyTick) {
+                s0 = baseSeed + uint(chunkyVal);
+              } else {
+                float bPhi = float(pcg4d(uvec4(p, u_salt ^ 0x3c6ef372u, 0x9e3779b9u)).x >> 8u) * (1.0 / 16777216.0);
+                s0 = baseSeed + uint(int(floor(localPhase + bPhi)));
+              }
 
               // 3d. Stateless single-sheet integer-travel sliding areas coupled to speed-section clocks
-              for (int i = 0; i < 3; i++) {
-                float fade = u_slideFade[i];
-                if (fade <= 0.002) continue;
-                float sGate = smoothstep(0.04 + float(i) * 0.14, 0.26 + float(i) * 0.18, u_rot);
-                if (sGate <= 0.001) continue;
-                int kind = int(u_slideMeta[i].x + 0.5);
-                int sMode = int(u_slideMeta[i].w + 0.5);
-                float w = evalShapeWeight(u_slideRects[i], u_slideAxes[i], u_slideMeta[i], u_slideShapeSeed[i], fc);
-                if (!(kind == 2 && sMode == 1) && w <= 0.002) continue;
-                uint shSeed = u_slideShapeSeed[i];
-                float eff = fade * sGate * (1.0 - wakeW * 0.65);
+              if (u_counts.w != 0u) {
+                for (int i = 0; i < 3; i++) {
+                  if ((u_counts.w & (1u << uint(i))) == 0u) continue;
+                  float fade = u_slideFade[i];
+                  int kind = int(u_slideMeta[i].x + 0.5);
+                  int sMode = int(u_slideMeta[i].w + 0.5);
+                  float w = evalShapeWeight(u_slideRects[i], u_slideAxes[i], u_slideMeta[i], u_slideShapeSeed[i], fc);
+                  if (!(kind == 2 && sMode == 1) && w <= 0.002) continue;
+                  uint shSeed = u_slideShapeSeed[i];
+                  float eff = fade * (1.0 - wakeW * 0.65);
 
-                ivec2 tr = u_slideTravel[i * 4 + bankIdx];
-                if (tearStep != 0) tr -= ivec2(clamp(tr, ivec2(-1), ivec2(1))) * tearStep;
-                uint bKey = shSeed ^ 0x5be0cd19u;
-                float mask;
-                if (kind == 2 && sMode == 1) {
-                  float sv = w * 2.0 - 1.0;
-                  if (sv < 0.0) {
-                    tr = -tr;
-                    bKey = shSeed ^ 0x13579bdfu;
+                  ivec2 tr = u_slideTravel[i * 4 + bankIdx];
+                  if (tearStep != 0) tr -= ivec2(clamp(tr, ivec2(-1), ivec2(1))) * tearStep;
+                  uint bKey = shSeed ^ 0x5be0cd19u;
+                  float mask;
+                  if (kind == 2 && sMode == 1) {
+                    float sv = w * 2.0 - 1.0;
+                    if (sv < 0.0) {
+                      tr = -tr;
+                      bKey = shSeed ^ 0x13579bdfu;
+                    } else {
+                      bKey = shSeed ^ 0x2468ace0u;
+                    }
+                    mask = abs(sv) * eff;
                   } else {
-                    bKey = shSeed ^ 0x2468ace0u;
+                    mask = ((kind == 2 || sMode == 1) ? (w * w) : w) * eff;
                   }
-                  mask = abs(sv) * eff;
-                } else {
-                  mask = ((kind == 2 || sMode == 1) ? (w * w) : w) * eff;
-                }
-                if (mask > 0.002) {
-                  uvec2 pS = uvec2(ip + tr);
-                  float g = float(pcg4d(uvec4(pS, bKey ^ 0x517cc1b7u, s1)).x >> 8u) * (1.0 / 16777216.0);
-                  if (g < mask) {
-                    p = pS;
-                    s0 = bKey;
+                  if (mask > 0.002) {
+                    uvec2 pS = uvec2(ip + tr);
+                    float g = float(pcg4d(uvec4(pS, bKey ^ 0x517cc1b7u, s1)).x >> 8u) * (1.0 / 16777216.0);
+                    if (g < mask) {
+                      p = pS;
+                      s0 = bKey;
+                    }
                   }
                 }
               }
 
-              // 3e. Screenshot-proof temporal ghosts (boil, chromatic RGB boil, blend, and slide)
+              // 3e. Screenshot-proof temporal ghosts (padded AABB early-out + gate-before-texture-sample)
               bool customRgba = false;
-              if (u_ghostStrength > 0.001 && u_ghostRect.z > 0.0) {
+              if (u_ghostStrength > 0.001 && u_ghostRect.z > 0.0 &&
+                  fc.x >= u_ghostRect.x - 2.0 && fc.x < u_ghostRect.x + u_ghostRect.z + 2.0 &&
+                  fc.y >= u_ghostRect.y - 2.0 && fc.y < u_ghostRect.y + u_ghostRect.w + 2.0) {
                 float mask = evalGhostMask(fc + mix4x4(ip, u_ghostSeed ^ 0x6a09e667u, 1.0));
                 if (mask > 0.002) {
-                  vec2 mfc = fc + mix4x4(ip, u_ghostSeed ^ 0xbb67ae85u, 1.0);
-                  vec2 guv = clamp((mfc - u_ghostRect.xy) / u_ghostRect.zw, vec2(0.0), vec2(1.0));
-                  guv.y = 1.0 - guv.y;
                   uint bandKey = u_ghostSeed ^ 0x243f6a88u;
-
-                  if (u_ghostMode == 4u || u_ghostMode == 5u) {
+                  if (u_ghostMode == 1u || u_ghostMode == 3u) {
+                    float gate = float(pcg4d(uvec4(p, bandKey ^ 0x517cc1b7u, s1)).x >> 8u) * (1.0 / 16777216.0);
+                    if (gate < mask) {
+                      vec2 mfc = fc + mix4x4(ip, u_ghostSeed ^ 0xbb67ae85u, 1.0);
+                      vec2 guv = clamp((mfc - u_ghostRect.xy) / u_ghostRect.zw, vec2(0.0), vec2(1.0));
+                      guv.y = 1.0 - guv.y;
+                      float tone = ghostToneDithered(guv, ip);
+                      float boilTone = u_ghostMode == 3u ? (1.0 - tone) : tone;
+                      float rate = pow(boilTone, 2.2);
+                      float phi = float(pcg4d(uvec4(p, u_ghostSeed ^ 0x6c62272eu, s1)).x >> 8u) * (1.0 / 16777216.0);
+                      uint tickId = uint(int(floor(localBoil * rate + phi)));
+                      s0 = bandKey ^ (tickId * 0x85ebca6bu);
+                    }
+                  } else if (u_ghostMode == 4u) {
+                    float gate = float(pcg4d(uvec4(p, bandKey ^ 0x517cc1b7u, s1)).x >> 8u) * (1.0 / 16777216.0);
+                    if (gate < mask) {
+                      vec2 mfc = fc + mix4x4(ip, u_ghostSeed ^ 0xbb67ae85u, 1.0);
+                      vec2 guv = clamp((mfc - u_ghostRect.xy) / u_ghostRect.zw, vec2(0.0), vec2(1.0));
+                      guv.y = 1.0 - guv.y;
+                      vec3 rgb = ghostRgbDithered(guv, ip);
+                      vec3 rates = pow(rgb, vec3(2.2));
+                      uvec4 ph = pcg4d(uvec4(p, u_ghostSeed ^ 0x6c62272eu, s1));
+                      vec3 phi = vec3(ph.xyz >> 8u) * (1.0 / 16777216.0);
+                      uint tR = uint(int(floor(localBoil * rates.r + phi.r)));
+                      uint tG = uint(int(floor(localBoil * rates.g + phi.g)));
+                      uint tB = uint(int(floor(localBoil * rates.b + phi.b)));
+                      uint rR = pcg4d(uvec4(p, bandKey ^ (tR * 0x85ebca6bu), s1)).x;
+                      uint rG = pcg4d(uvec4(p, bandKey ^ (tG * 0xc2b2ae35u), s1)).y;
+                      uint rB = pcg4d(uvec4(p, bandKey ^ (tB * 0x27d4eb2fu), s1)).z;
+                      uint rA = pcg4d(uvec4(p, bandKey ^ (tG * 0x165667b1u), s1)).w;
+                      rgba = vec4(uvec4(rR, rG, rB, rA) >> 8u) * (1.0 / 16777216.0);
+                      customRgba = true;
+                    }
+                  } else if (u_ghostMode == 5u) {
+                    vec2 mfc = fc + mix4x4(ip, u_ghostSeed ^ 0xbb67ae85u, 1.0);
+                    vec2 guv = clamp((mfc - u_ghostRect.xy) / u_ghostRect.zw, vec2(0.0), vec2(1.0));
+                    guv.y = 1.0 - guv.y;
                     vec3 rgb = ghostRgbDithered(guv, ip);
                     float chroma = max(rgb.r, max(rgb.g, rgb.b)) - min(rgb.r, min(rgb.g, rgb.b));
-                    if (u_ghostMode == 5u && chroma > 0.14) {
+                    if (chroma > 0.14) {
                       float slideMask = smoothstep(0.14, 0.55, chroma) * mask * 0.90;
-                      uvec2 pS = uvec2(ip + u_ghostTravel[bankIdx]);
+                      ivec2 gTr = u_ghostTravel[bankIdx];
+                      if (tearStep != 0) gTr -= ivec2(clamp(gTr, ivec2(-1), ivec2(1))) * tearStep;
+                      uvec2 pS = uvec2(ip + gTr);
                       float gs = float(pcg4d(uvec4(pS, bandKey ^ 0x517cc1b7u, s1)).x >> 8u) * (1.0 / 16777216.0);
                       if (gs < slideMask) {
                         uvec4 rs = pcg4d(uvec4(pS, bandKey, s1));
@@ -990,26 +1079,18 @@
                       }
                     }
                   } else {
+                    vec2 mfc = fc + mix4x4(ip, u_ghostSeed ^ 0xbb67ae85u, 1.0);
+                    vec2 guv = clamp((mfc - u_ghostRect.xy) / u_ghostRect.zw, vec2(0.0), vec2(1.0));
+                    guv.y = 1.0 - guv.y;
                     float tone = ghostToneDithered(guv, ip);
-                    if (u_ghostMode == 1u || u_ghostMode == 3u) {
-                      float boilTone = u_ghostMode == 3u ? (1.0 - tone) : tone;
-                      float rate = pow(boilTone, 2.2);
-                      float phi = float(pcg4d(uvec4(p, u_ghostSeed ^ 0x6c62272eu, s1)).x >> 8u) * (1.0 / 16777216.0);
-                      uint tickId = uint(int(floor(localBoil * rate + phi)));
-                      float gate = float(pcg4d(uvec4(p, bandKey ^ 0x517cc1b7u, s1)).x >> 8u) * (1.0 / 16777216.0);
-                      if (gate < mask) {
-                        s0 = bandKey ^ (tickId * 0x85ebca6bu);
-                      }
-                    } else {
-                      float gMask = pow(u_ghostMode == 2u ? (1.0 - tone) : tone, 1.35) * mask;
-                      ivec2 gTr = u_ghostTravel[bankIdx];
-                      if (tearStep != 0) gTr -= ivec2(clamp(gTr, ivec2(-1), ivec2(1))) * tearStep;
-                      uvec2 pS = uvec2(ip + gTr);
-                      float g = float(pcg4d(uvec4(pS, bandKey ^ 0x517cc1b7u, s1)).x >> 8u) * (1.0 / 16777216.0);
-                      if (g < gMask) {
-                        p = pS;
-                        s0 = bandKey;
-                      }
+                    float gMask = pow(u_ghostMode == 2u ? (1.0 - tone) : tone, 1.35) * mask;
+                    ivec2 gTr = u_ghostTravel[bankIdx];
+                    if (tearStep != 0) gTr -= ivec2(clamp(gTr, ivec2(-1), ivec2(1))) * tearStep;
+                    uvec2 pS = uvec2(ip + gTr);
+                    float g = float(pcg4d(uvec4(pS, bandKey ^ 0x517cc1b7u, s1)).x >> 8u) * (1.0 / 16777216.0);
+                    if (g < gMask) {
+                      p = pS;
+                      s0 = bandKey;
                     }
                   }
                 }
@@ -1027,7 +1108,7 @@
             else if (mode == 3u) rgba = rgba.bgra;
 
             vec3 col = pow(rgba.rgb * rgba.a, vec3(1.15)) * 0.66;
-            vec2 uv = gl_FragCoord.xy / max(vec2(1.0), u_res);
+            vec2 uv = gl_FragCoord.xy * u_invRes;
             vec2 sv = uv - 0.5;
             col *= 1.0 - smoothstep(0.18, 0.85, length(sv)) * 0.52;
             float sA = ghostVNoise(uv * 1.55 + vec2(u_time * 0.028, -u_time * 0.019), s1 ^ 0x3c6ef372u);
@@ -1035,10 +1116,7 @@
             float swell = sA * 0.62 + sB * 0.38;
             float pulse = 0.5 + 0.5 * sin(u_time * 0.17 + sA * 4.2);
             float zone = clamp(swell * 0.78 + pulse * 0.22, 0.0, 1.0);
-            float swellDepth = smoothstep(0.0, 0.85, u_rotVis);
-            float zMin = mix(0.84, 0.24, swellDepth);
-            float zMax = mix(1.12, 1.56, swellDepth);
-            col *= mix(zMin, zMax, smoothstep(0.16, 0.84, zone));
+            col *= mix(u_swellRange.x, u_swellRange.y, smoothstep(0.16, 0.84, zone));
             if (inMorton) {
               uint mMask = (1u << u_mortonBits) - 1u;
               uvec2 muv = mortonSwizzle(screenP, u_mortonBits);
@@ -1115,6 +1193,7 @@
         let uShearLine = null;
         let uShearMeta = null;
         let uWake = null;
+        let uWakeBounds = null;
         let uTdr = null;
         let uScanFault = null;
         let uMortonRect = null;
@@ -1123,11 +1202,14 @@
         let uGddrFault = null;
         let uFaultSeed = null;
         let uNanTiles = null;
+        let uCounts = null;
+        let uSwellRange = null;
+        let uFaultRates = null;
         let uSalt = null;
-        let uRot = null;
         let uRotVis = null;
         let uTime = null;
         let uRes = null;
+        let uInvRes = null;
         let uScars = null;
         let uScarMeta = null;
         let uBad = null;
@@ -1173,6 +1255,8 @@
         const slideAcc = new Float32Array(3 * 4 * 2);
         const slideTravel = new Int32Array(3 * 4 * 2);
         const slideFade = new Float32Array(3);
+        const slideEff = new Float32Array(3);
+        const slideSGate = new Float32Array(3);
         const slideVx = new Float32Array(3);
         const slideVy = new Float32Array(3);
         const slideCoherence = new Float32Array(3);
@@ -1181,6 +1265,64 @@
         const slideRest = new Float64Array(3);
         const slideClocks = [createClock(), createClock(), createClock()];
         let slideRectsDirty = true;
+        // GLSL-equivalent float32 smoothstep + CPU-hoisted rot gates/rates/swell range
+        function smoothstepF32(e0, e1, x) {
+          const t = Math.fround(Math.max(0, Math.min(1, Math.fround(x - e0) / Math.fround(e1 - e0))));
+          return Math.fround(t * t * Math.fround(3 - 2 * t));
+        }
+        const swellRange = new Float32Array([0.84, 1.12]);
+        const faultRates = new Uint32Array(4);
+        const countsData = new Uint32Array(4); // badCount, activeScarCount, activeNanCount, activeSlideMask
+        let rotVisDirty = true;
+        function refreshRotDerived() {
+          const r = Math.fround(rotVal);
+          let metaChanged = false;
+          for (let i = 0; i < 3; i++) {
+            const sg = smoothstepF32(Math.fround(0.06 + i * 0.14), Math.fround(0.28 + i * 0.18), r);
+            if (bankMeta[i * 4 + 3] !== sg) {
+              bankMeta[i * 4 + 3] = sg;
+              metaChanged = true;
+            }
+            slideSGate[i] = smoothstepF32(Math.fround(0.04 + i * 0.14), Math.fround(0.26 + i * 0.18), r);
+          }
+          if (metaChanged) bankRectsDirty = true;
+          const rv = shyMode ? 0 : r;
+          const swellDepth = smoothstepF32(0, 0.85, rv);
+          swellRange[0] = Math.fround(0.84 + (0.24 - 0.84) * swellDepth);
+          swellRange[1] = Math.fround(1.12 + (1.56 - 1.12) * swellDepth);
+          if (rv > 0.001) {
+            faultRates[0] = Math.floor(Math.fround(rv * rv * 14.0)) >>> 0;
+            faultRates[1] = Math.floor(Math.fround(smoothstepF32(0.12, 1.0, rv) * 6.0)) >>> 0;
+            faultRates[2] = Math.floor(Math.fround(smoothstepF32(0.10, 1.0, rv) * 7.0)) >>> 0;
+            faultRates[3] = Math.floor(Math.fround(smoothstepF32(0.14, 1.0, rv) * 9.0)) >>> 0;
+          } else {
+            faultRates[0] = faultRates[1] = faultRates[2] = faultRates[3] = 0;
+          }
+          rotVisDirty = true;
+        }
+        // Reusable zero-GC scratch return objects for per-frame synchronous queries
+        const _faultOut = { tdrPhase: 0, pingPong: false, pingStep: 0, strideSlope: 0 };
+        const _shearOut = { dx: 0, dy: 0 };
+        const _fieldOut = { target: 0, fx: 1, fy: 0, speed: 0, hitched: false, interval: 16 };
+        // Dirty-gate tracking for optional uniform uploads (invalidated in init())
+        let wakeDirty = true;
+        let wakeHasActive = false;
+        const wakeBounds = new Float32Array([1, 1, -1, -1]);
+        let shearUploadedActive = true;
+        let tdrUploadedActive = true;
+        let scanUploadedActive = true;
+        let mortonUploadedActive = true;
+        let linkUploadedActive = true;
+        let gddrUploadedActive = true;
+        let faultSeedDirty = true;
+        let ghostMetaDirty = true;
+        let lastGhostStrength = -1;
+        let activeScarCount = 0;
+        let activeNanCount = 0;
+        let countsDirty = true;
+        const activeScars = new Float32Array(8 * 4);
+        const activeScarMeta = new Uint32Array(8 * 2);
+        const activeNan = new Float32Array(4 * 4);
         // Fault-line axis shear state
         const shearLine = new Float32Array(4); // ox, oy, cosA, sinA
         const shearMeta = new Float32Array(4); // shiftPx, ribbonHalfW, featherPx, active
@@ -1287,6 +1429,7 @@
         let faultSeed = crypto.getRandomValues(new Uint32Array(1))[0];
         function bumpFaultSeed() {
           faultSeed = (faultSeed + 0x9e3779b9) >>> 0;
+          faultSeedDirty = true;
         }
         function spawnNanTile(screenX, screenY, now) {
           if (shyMode || target.width < 16 || target.height < 16) return;
@@ -1354,6 +1497,7 @@
           }
           bankAxes[idx * 2] = Math.cos(angle);
           bankAxes[idx * 2 + 1] = Math.sin(angle);
+          bankMeta[o + 3] = smoothstepF32(Math.fround(0.06 + idx * 0.14), Math.fround(0.28 + idx * 0.18), Math.fround(rotVal));
           bankShapeSeed[idx] = crypto.getRandomValues(new Uint32Array(1))[0];
           bankRectsDirty = true;
         }
@@ -1447,6 +1591,57 @@
         let badCount = 0;
         let badDirty = true;
 
+        function stepSlideTravelSlot(zoneIdx, slotIdx, vxBase, vyBase, sClk, movePatch, now, busStalled, busRewind) {
+          if (busStalled || now < sClk.hitchUntil) return false;
+          const deepCrawl = sClk.noiseInterval > 180;
+          if (deepCrawl && now - sClk.lastNoise < sClk.noiseInterval && sClk !== bankClocks[1] && sClk !== bankClocks[2] && sClk !== bankClocks[3]) return false;
+          if (deepCrawl && (sClk === bankClocks[1] || sClk === bankClocks[2] || sClk === bankClocks[3]) && sClk.lastNoise !== now) return false;
+          const effDir = busRewind ? -1 : sClk.dir;
+          const vx = vxBase * effDir;
+          const vy = vyBase * effDir;
+          const maxA = Math.max(Math.abs(vx), Math.abs(vy), 1e-4);
+          const k = slotIdx * 2;
+          slideAcc[k] += vx / maxA;
+          slideAcc[k + 1] += vy / maxA;
+          const sx = Math.max(-1, Math.min(1, Math.trunc(slideAcc[k])));
+          const sy = Math.max(-1, Math.min(1, Math.trunc(slideAcc[k + 1])));
+          slideAcc[k] -= sx;
+          slideAcc[k + 1] -= sy;
+          slideTravel[k] = (slideTravel[k] + sx) | 0;
+          slideTravel[k + 1] = (slideTravel[k + 1] + sy) | 0;
+          if (movePatch) {
+            if ((sx !== 0 || sy !== 0) && slideMeta[zoneIdx * 4] < 1.5) {
+              const o = zoneIdx * 4;
+              slideRects[o] -= sx * 0.18;
+              slideRects[o + 1] -= sy * 0.18;
+              slideRectsDirty = true;
+            }
+            sClk.lastNoise = now;
+          }
+          return slideFade[zoneIdx] > 0.002 && (sx !== 0 || sy !== 0);
+        }
+
+        function stepGhostTravelSlot(b, sClk, ownClk, now, busStalled, busRewind) {
+          if (busStalled || now < sClk.hitchUntil) return false;
+          const deepCrawl = sClk.noiseInterval > 180;
+          if (deepCrawl && (ownClk ? (now - sClk.lastNoise < sClk.noiseInterval) : (sClk.lastNoise !== now))) return false;
+          const effDir = busRewind ? -1 : sClk.dir;
+          const vx = ghostVx * effDir;
+          const vy = ghostVy * effDir;
+          const maxA = Math.max(Math.abs(vx), Math.abs(vy), 1e-4);
+          const k = b * 2;
+          ghostAcc[k] += vx / maxA;
+          ghostAcc[k + 1] += vy / maxA;
+          const gx = Math.max(-1, Math.min(1, Math.trunc(ghostAcc[k])));
+          const gy = Math.max(-1, Math.min(1, Math.trunc(ghostAcc[k + 1])));
+          ghostAcc[k] -= gx;
+          ghostAcc[k + 1] -= gy;
+          ghostTravel[k] = (ghostTravel[k] + gx) | 0;
+          ghostTravel[k + 1] = (ghostTravel[k + 1] + gy) | 0;
+          if (ownClk) sClk.lastNoise = now;
+          return gx !== 0 || gy !== 0;
+        }
+
         function linkProg(vsSrc, fsSrc) {
           const vs = compile(gl.VERTEX_SHADER, vsSrc);
           const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
@@ -1472,8 +1667,9 @@
           program = null;
           uBankSeeds = uBankRects = uBankAxes = uBankMeta = uBankShapeSeed = uBankSlow = uBankPhase = uGhostBoilPhase = null;
           uBankTicks = uGhostTravel = uSlideRects = uSlideAxes = uSlideMeta = uSlideShapeSeed = uSlideTravel = uSlideFade = null;
-          uShearLine = uShearMeta = uWake = uTdr = uScanFault = uMortonRect = uMortonBits = null;
-          uLinkFault = uGddrFault = uFaultSeed = uNanTiles = uSalt = uRot = uRotVis = uTime = uRes = uScars = uScarMeta = uBad = null;
+          uShearLine = uShearMeta = uWake = uWakeBounds = uTdr = uScanFault = uMortonRect = uMortonBits = null;
+          uLinkFault = uGddrFault = uFaultSeed = uNanTiles = uCounts = uSwellRange = uFaultRates = null;
+          uSalt = uRotVis = uTime = uRes = uInvRes = uScars = uScarMeta = uBad = null;
           uGhost = uGhostRect = uGhostTone = uGhostSeed = uGhostMode = uGhostStrength = null;
 
           program = linkProg(vertSrc, fragSrc);
@@ -1499,6 +1695,7 @@
           uShearLine = gl.getUniformLocation(program, 'u_shearLine');
           uShearMeta = gl.getUniformLocation(program, 'u_shearMeta');
           uWake = gl.getUniformLocation(program, 'u_wake');
+          uWakeBounds = gl.getUniformLocation(program, 'u_wakeBounds');
           uTdr = gl.getUniformLocation(program, 'u_tdr');
           uScanFault = gl.getUniformLocation(program, 'u_scanFault');
           uMortonRect = gl.getUniformLocation(program, 'u_mortonRect');
@@ -1507,11 +1704,14 @@
           uGddrFault = gl.getUniformLocation(program, 'u_gddrFault');
           uFaultSeed = gl.getUniformLocation(program, 'u_faultSeed');
           uNanTiles = gl.getUniformLocation(program, 'u_nanTiles');
+          uCounts = gl.getUniformLocation(program, 'u_counts');
+          uSwellRange = gl.getUniformLocation(program, 'u_swellRange');
+          uFaultRates = gl.getUniformLocation(program, 'u_faultRates');
           uSalt = gl.getUniformLocation(program, 'u_salt');
-          uRot = gl.getUniformLocation(program, 'u_rot');
           uRotVis = gl.getUniformLocation(program, 'u_rotVis');
           uTime = gl.getUniformLocation(program, 'u_time');
           uRes = gl.getUniformLocation(program, 'u_res');
+          uInvRes = gl.getUniformLocation(program, 'u_invRes');
           uScars = gl.getUniformLocation(program, 'u_scars');
           uScarMeta = gl.getUniformLocation(program, 'u_scarMeta');
           uBad = gl.getUniformLocation(program, 'u_bad');
@@ -1532,13 +1732,26 @@
           gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
           if (uGhost) gl.uniform1i(uGhost, 0);
           if (uSalt) gl.uniform1ui(uSalt, salt);
-          if (uRes) gl.uniform2f(uRes, Math.max(1, target.width), Math.max(1, target.height));
+          const initW = Math.max(1, target.width);
+          const initH = Math.max(1, target.height);
+          if (uRes) gl.uniform2f(uRes, initW, initH);
+          if (uInvRes) gl.uniform2f(uInvRes, 1 / initW, 1 / initH);
+          if (uWakeBounds) gl.uniform4f(uWakeBounds, 1, 1, -1, -1);
 
           if (ghostImg) ghostTexDirty = true;
           bankRectsDirty = true;
           slideRectsDirty = true;
           scarsDirty = true;
           badDirty = true;
+          nanDirty = true;
+          wakeDirty = true;
+          countsDirty = true;
+          rotVisDirty = true;
+          faultSeedDirty = true;
+          ghostMetaDirty = true;
+          lastGhostStrength = -1;
+          shearUploadedActive = tdrUploadedActive = scanUploadedActive = mortonUploadedActive = linkUploadedActive = gddrUploadedActive = true;
+          refreshRotDerived();
           return uBankSeeds !== null;
         }
 
@@ -1573,10 +1786,13 @@
             if (!lost) {
               gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
               if (uRes) gl.uniform2f(uRes, w, h);
+              if (uInvRes) gl.uniform2f(uInvRes, 1 / Math.max(1, w), 1 / Math.max(1, h));
             }
           },
           setRot(v) {
+            if (v === rotVal) return;
             rotVal = v;
+            refreshRotDerived();
           },
           setShy(flag) {
             const next = !!flag;
@@ -1585,6 +1801,8 @@
             scarsDirty = true;
             badDirty = true;
             nanDirty = true;
+            countsDirty = true;
+            refreshRotDerived();
             if (shyMode) {
               tdrState.phase = 0;
               tdrData.fill(0);
@@ -1597,18 +1815,18 @@
               linkFault.fill(0);
               nanTiles.fill(0);
               nanExpiry.fill(0);
+              tdrUploadedActive = mortonUploadedActive = gddrUploadedActive = linkUploadedActive = true;
             }
           },
           addNanTile(screenX, screenY, now) {
             spawnNanTile(screenX, screenY, now);
           },
           getFaultState() {
-            return {
-              tdrPhase: shyMode ? 0 : tdrState.phase,
-              pingPong: swapState.active,
-              pingStep: swapState.step,
-              strideSlope: shyMode ? 0 : scanFault[2],
-            };
+            _faultOut.tdrPhase = shyMode ? 0 : tdrState.phase;
+            _faultOut.pingPong = swapState.active;
+            _faultOut.pingStep = swapState.step;
+            _faultOut.strideSlope = shyMode ? 0 : scanFault[2];
+            return _faultOut;
           },
           addScar(x, yTop, w, h, blockShift, ttlMs, now) {
             const idx = scarCursor;
@@ -1675,6 +1893,7 @@
             ghostBoilPhase = 0;
             ghostClock.end = 0; // force fresh warped phase on each apparition
             ghostTexDirty = true;
+            ghostMetaDirty = true;
           },
           updateGhost(strength) {
             ghostStrength = strength;
@@ -1697,8 +1916,10 @@
             wakeData.copyWithin(4, 0, (WAKE_MAX - 1) * 4);
             wakeData[0] = screenX;
             wakeData[1] = yGL;
-            wakeData[2] = (now - startTime) * 0.001;
+            wakeData[2] = Math.fround((now - startTime) * 0.001);
             wakeData[3] = energy;
+            wakeDirty = true;
+            wakeHasActive = true;
           },
           sampleShear(screenX, screenY) {
             if (shyMode || shearMeta[3] < 0.5 || Math.abs(shearMeta[0]) < 0.5) return null;
@@ -1713,7 +1934,9 @@
             if (!inCut) return null;
             // Shift along cut axis: GL (ax, ay) -> Canvas2D screen (-ax * shift, +ay * shift) visual displacement
             const sh = shearMeta[0];
-            return { dx: -ax * sh * 0.55, dy: ay * sh * 0.55 };
+            _shearOut.dx = -ax * sh * 0.55;
+            _shearOut.dy = ay * sh * 0.55;
+            return _shearOut;
           },
           isBusStalled(now) {
             return now < busStallUntil;
@@ -1728,12 +1951,9 @@
             let bestI = -1;
 
             for (let i = 0; i < 3; i++) {
-              const gLo = 0.06 + i * 0.14;
-              const gHi = 0.28 + i * 0.18;
-              const gt = Math.max(0, Math.min(1, (rotVal - gLo) / (gHi - gLo)));
-              const secGate = gt * gt * (3 - 2 * gt);
-              if (secGate <= 0.001) continue;
               const o = i * 4;
+              const secGate = bankMeta[o + 3];
+              if (secGate <= 0.001) continue;
               const dx = x - bankRects[o];
               const dy = yGL - bankRects[o + 1];
               const ax = bankAxes[i * 2];
@@ -1832,10 +2052,7 @@
             for (let i = 0; i < 3; i++) {
               const fade = slideFade[i];
               if (fade <= 0.01) continue;
-              const sLo = 0.04 + i * 0.14;
-              const sHi = 0.26 + i * 0.18;
-              const st = Math.max(0, Math.min(1, (rotVal - sLo) / (sHi - sLo)));
-              const sGate = st * st * (3 - 2 * st);
+              const sGate = slideSGate[i];
               if (sGate <= 0.001) continue;
 
               const o = i * 4;
@@ -1900,7 +2117,13 @@
               }
             }
 
-            return { target: targetAbl, fx, fy, speed, hitched, slow: secSlow, dir: secDir, interval };
+            _fieldOut.target = targetAbl;
+            _fieldOut.fx = fx;
+            _fieldOut.fy = fy;
+            _fieldOut.speed = speed;
+            _fieldOut.hitched = hitched;
+            _fieldOut.interval = interval;
+            return _fieldOut;
           },
           draw(now, forceAll = false) {
             if (lost) return;
@@ -2242,10 +2465,12 @@
               }
             }
             let anySlideActive = false;
+            let slideMask = 0;
             for (let i = 0; i < 3; i++) {
               const sLo = 0.04 + i * 0.14;
               if (rotVal <= sLo) {
                 slideFade[i] = 0;
+                slideEff[i] = 0;
                 continue;
               }
               const clk = slideClocks[i];
@@ -2257,6 +2482,7 @@
               let age = now - slideBorn[i];
               if (age < 0) {
                 slideFade[i] = 0;
+                slideEff[i] = 0;
                 continue;
               }
               if (age >= slideLife[i] + slideRest[i]) {
@@ -2265,49 +2491,23 @@
               } else if (age >= slideLife[i]) {
                 // Cooldown rest between sliding zones so sliding stays intermittent & accentual
                 slideFade[i] = 0;
+                slideEff[i] = 0;
                 continue;
               }
               const fadeIn = Math.min(1, Math.max(0, age / 2000));
               const fadeOut = Math.min(1, Math.max(0, (slideLife[i] - age) / 2200));
               const env = (fadeIn * fadeIn * (3 - 2 * fadeIn)) * (fadeOut * fadeOut * (3 - 2 * fadeOut));
               slideFade[i] = env * slideCoherence[i];
-              if (slideFade[i] > 0.002) anySlideActive = true;
+              const sGate = slideSGate[i];
+              slideEff[i] = slideFade[i] * sGate;
+              if (slideFade[i] > 0.002 && sGate > 0.001) {
+                anySlideActive = true;
+                slideMask |= (1 << i);
+              }
 
-              // Step all 4 bank-coupled travel slots for this sliding zone:
-              //   b === 0: zone's own slideClock; b === 1..3: overlapping speed section's bankClock
-              //   so hitched/crawling/rewinding speed sections slice right through sliding currents!
-              const stepTravelSlot = (slotIdx, vxBase, vyBase, sClk, movePatch) => {
-                if (busStalled || now < sClk.hitchUntil) return;
-                const deepCrawl = sClk.noiseInterval > 180;
-                if (deepCrawl && now - sClk.lastNoise < sClk.noiseInterval && sClk !== bankClocks[1] && sClk !== bankClocks[2] && sClk !== bankClocks[3]) return;
-                if (deepCrawl && (sClk === bankClocks[1] || sClk === bankClocks[2] || sClk === bankClocks[3]) && sClk.lastNoise !== now) return;
-                const effDir = busRewind ? -1 : sClk.dir;
-                const vx = vxBase * effDir;
-                const vy = vyBase * effDir;
-                const maxA = Math.max(Math.abs(vx), Math.abs(vy), 1e-4);
-                const k = slotIdx * 2;
-                slideAcc[k] += vx / maxA;
-                slideAcc[k + 1] += vy / maxA;
-                const sx = Math.max(-1, Math.min(1, Math.trunc(slideAcc[k])));
-                const sy = Math.max(-1, Math.min(1, Math.trunc(slideAcc[k + 1])));
-                slideAcc[k] -= sx;
-                slideAcc[k + 1] -= sy;
-                slideTravel[k] = (slideTravel[k] + sx) | 0;
-                slideTravel[k + 1] = (slideTravel[k + 1] + sy) | 0;
-                if (movePatch) {
-                  if ((sx !== 0 || sy !== 0) && slideMeta[i * 4] < 1.5) {
-                    const o = i * 4;
-                    slideRects[o] -= sx * 0.18;
-                    slideRects[o + 1] -= sy * 0.18;
-                    slideRectsDirty = true;
-                  }
-                  sClk.lastNoise = now;
-                }
-                if (slideFade[i] > 0.002 && (sx !== 0 || sy !== 0)) stepped = true;
-              };
-              stepTravelSlot(i * 4, slideVx[i], slideVy[i], clk, true);
+              if (stepSlideTravelSlot(i, i * 4, slideVx[i], slideVy[i], clk, true, now, busStalled, busRewind)) stepped = true;
               for (let b = 1; b < 4; b++) {
-                stepTravelSlot(i * 4 + b, slideVx[i], slideVy[i], bankClocks[b], false);
+                if (stepSlideTravelSlot(i, i * 4 + b, slideVx[i], slideVy[i], bankClocks[b], false, now, busStalled, busRewind)) stepped = true;
               }
             }
             if (ghostStrength > 0.001) {
@@ -2322,29 +2522,9 @@
                 stepped = true;
               }
               if (!isBoil) {
-                const stepGhostSlot = (b, sClk, ownClk) => {
-                  if (busStalled || now < sClk.hitchUntil) return;
-                  const deepCrawl = sClk.noiseInterval > 180;
-                  if (deepCrawl && (ownClk ? (now - sClk.lastNoise < sClk.noiseInterval) : (sClk.lastNoise !== now))) return;
-                  const effDir = busRewind ? -1 : sClk.dir;
-                  const vx = ghostVx * effDir;
-                  const vy = ghostVy * effDir;
-                  const maxA = Math.max(Math.abs(vx), Math.abs(vy), 1e-4);
-                  const k = b * 2;
-                  ghostAcc[k] += vx / maxA;
-                  ghostAcc[k + 1] += vy / maxA;
-                  const gx = Math.max(-1, Math.min(1, Math.trunc(ghostAcc[k])));
-                  const gy = Math.max(-1, Math.min(1, Math.trunc(ghostAcc[k + 1])));
-                  ghostAcc[k] -= gx;
-                  ghostAcc[k + 1] -= gy;
-                  ghostTravel[k] = (ghostTravel[k] + gx) | 0;
-                  ghostTravel[k + 1] = (ghostTravel[k + 1] + gy) | 0;
-                  if (ownClk) sClk.lastNoise = now;
-                  if (gx !== 0 || gy !== 0) stepped = true;
-                };
-                stepGhostSlot(0, ghostClock, true);
+                if (stepGhostTravelSlot(0, ghostClock, true, now, busStalled, busRewind)) stepped = true;
                 for (let b = 1; b < 4; b++) {
-                  stepGhostSlot(b, bankClocks[b], false);
+                  if (stepGhostTravelSlot(b, bankClocks[b], false, now, busStalled, busRewind)) stepped = true;
                 }
               }
             }
@@ -2354,7 +2534,64 @@
                 scarsDirty = true;
               }
             }
-            if (!stepped && !scarsDirty && !badDirty && !nanDirty && !bankRectsDirty && !slideRectsDirty && !ghostTexDirty && ghostStrength <= 0) return;
+
+            // Compute exact post-remap wake AABB once on CPU (95-100% of GPU pixels skip the 28-segment loop)
+            const timeSecF32 = Math.fround((now - startTime) * 0.001);
+            let wakeBoundsDirty = false;
+            if (wakeHasActive || wakeDirty) {
+              let minX = 1e9, minY = 1e9, maxX = -1e9, maxY = -1e9;
+              let anyW = false;
+              for (let i = 0; i < WAKE_MAX; i++) {
+                const o = i * 4;
+                const aw = wakeData[o + 3];
+                if (aw <= 0.005) break;
+                const az = wakeData[o + 2];
+                const ageA = Math.fround(timeSecF32 - az);
+                if (ageA > 1.575) break; // WAKE_DUR (1.45) + 0.12 + tiny f32 slack
+                if (ageA < -0.002) continue;
+                const ax = wakeData[o];
+                const ay = wakeData[o + 1];
+                let bx = ax, by = ay;
+                if (i < WAKE_MAX - 1) {
+                  const bo = o + 4;
+                  const bw = wakeData[bo + 3];
+                  if (bw > 0.005) {
+                    const bz = wakeData[bo + 2];
+                    const dABx = ax - wakeData[bo];
+                    const dABy = ay - wakeData[bo + 1];
+                    if (Math.fround(az - bz) < 0.145 && (dABx * dABx + dABy * dABy) < 176400) {
+                      bx = wakeData[bo];
+                      by = wakeData[bo + 1];
+                    }
+                  }
+                }
+                const sMinX = (ax < bx ? ax : bx) - 88.5;
+                const sMinY = (ay < by ? ay : by) - 88.5;
+                const sMaxX = (ax > bx ? ax : bx) + 88.5;
+                const sMaxY = (ay > by ? ay : by) + 88.5;
+                if (sMinX < minX) minX = sMinX;
+                if (sMinY < minY) minY = sMinY;
+                if (sMaxX > maxX) maxX = sMaxX;
+                if (sMaxY > maxY) maxY = sMaxY;
+                anyW = true;
+              }
+              if (anyW) {
+                if (wakeBounds[0] !== minX || wakeBounds[1] !== minY || wakeBounds[2] !== maxX || wakeBounds[3] !== maxY) {
+                  wakeBounds[0] = minX;
+                  wakeBounds[1] = minY;
+                  wakeBounds[2] = maxX;
+                  wakeBounds[3] = maxY;
+                  wakeBoundsDirty = true;
+                }
+                wakeHasActive = true;
+              } else {
+                if (wakeHasActive || wakeBounds[0] <= wakeBounds[2]) {
+                  wakeBounds[0] = 1; wakeBounds[1] = 1; wakeBounds[2] = -1; wakeBounds[3] = -1;
+                  wakeBoundsDirty = true;
+                }
+                wakeHasActive = false;
+              }
+            }
 
             // Record clean frame into swapchain ring when not actively ping-ponging or hung
             if (!swapState.active && !tdrFrozen && stepped) {
@@ -2387,12 +2624,18 @@
             }
 
             // Single-pass stateless draw directly to screen (zero FBOs, zero extra VRAM)
-            if (uGhostStrength) gl.uniform1f(uGhostStrength, ghostStrength);
+            if (ghostStrength !== lastGhostStrength) {
+              if (uGhostStrength) gl.uniform1f(uGhostStrength, ghostStrength);
+              lastGhostStrength = ghostStrength;
+            }
             if (ghostStrength > 0.001) {
-              if (uGhostRect) gl.uniform4fv(uGhostRect, ghostRect);
-              if (uGhostTone) gl.uniform3fv(uGhostTone, ghostTone);
-              if (uGhostSeed) gl.uniform1ui(uGhostSeed, ghostSeed);
-              if (uGhostMode) gl.uniform1ui(uGhostMode, ghostMode);
+              if (ghostMetaDirty) {
+                if (uGhostRect) gl.uniform4fv(uGhostRect, ghostRect);
+                if (uGhostTone) gl.uniform3fv(uGhostTone, ghostTone);
+                if (uGhostSeed) gl.uniform1ui(uGhostSeed, ghostSeed);
+                if (uGhostMode) gl.uniform1ui(uGhostMode, ghostMode);
+                ghostMetaDirty = false;
+              }
               if (uGhostTravel) gl.uniform2iv(uGhostTravel, upGhostTravel);
             }
             if (uBankTicks) gl.uniform1iv(uBankTicks, upBankTicks);
@@ -2413,36 +2656,116 @@
             if (anySlideActive || forceAll || activeSwap) {
               if (uSlideTravel) gl.uniform2iv(uSlideTravel, upSlideTravel);
             }
-            if (uSlideFade) gl.uniform1fv(uSlideFade, slideFade);
+            if (anySlideActive || countsData[3] !== 0 || forceAll) {
+              if (uSlideFade) gl.uniform1fv(uSlideFade, slideEff);
+            }
             if (uBankSlow) gl.uniform1fv(uBankSlow, bankSlow);
             if (uBankPhase) gl.uniform1fv(uBankPhase, upBankPhase);
             if (uGhostBoilPhase) gl.uniform1f(uGhostBoilPhase, upGhostBoil);
-            if (uShearLine) gl.uniform4fv(uShearLine, shearLine);
-            if (uShearMeta) gl.uniform4fv(uShearMeta, shearMeta);
-            if (uWake) gl.uniform4fv(uWake, wakeData);
-            if (uTdr) gl.uniform4fv(uTdr, tdrData);
-            if (uScanFault) gl.uniform4fv(uScanFault, scanFault);
-            if (uMortonRect) gl.uniform4fv(uMortonRect, mortonRect);
-            if (uMortonBits) gl.uniform1ui(uMortonBits, shyMode ? 0 : mortonBits);
-            if (uLinkFault) gl.uniform4fv(uLinkFault, linkFault);
-            if (uGddrFault) gl.uniform4fv(uGddrFault, gddrFault);
-            if (uFaultSeed) gl.uniform1ui(uFaultSeed, faultSeed);
+            if (shearState.active || shearUploadedActive) {
+              if (uShearLine) gl.uniform4fv(uShearLine, shearLine);
+              if (uShearMeta) gl.uniform4fv(uShearMeta, shearMeta);
+              shearUploadedActive = shearState.active;
+            }
+            if (wakeDirty) {
+              if (uWake) gl.uniform4fv(uWake, wakeData);
+              wakeDirty = false;
+            }
+            if (wakeBoundsDirty) {
+              if (uWakeBounds) gl.uniform4fv(uWakeBounds, wakeBounds);
+            }
+            if (tdrState.phase > 0 || tdrUploadedActive) {
+              if (uTdr) gl.uniform4fv(uTdr, tdrData);
+              tdrUploadedActive = tdrState.phase > 0;
+            }
+            const scanActive = vblankState.active || strideState.active;
+            if (scanActive || scanUploadedActive) {
+              if (uScanFault) gl.uniform4fv(uScanFault, scanFault);
+              scanUploadedActive = scanActive;
+            }
+            if (mortonState.active || mortonUploadedActive) {
+              if (uMortonRect) gl.uniform4fv(uMortonRect, mortonRect);
+              if (uMortonBits) gl.uniform1ui(uMortonBits, shyMode ? 0 : mortonBits);
+              mortonUploadedActive = mortonState.active;
+            }
+            if (linkState.active || linkUploadedActive) {
+              if (uLinkFault) gl.uniform4fv(uLinkFault, linkFault);
+              linkUploadedActive = linkState.active;
+            }
+            if (gddrState.active || gddrUploadedActive) {
+              if (uGddrFault) gl.uniform4fv(uGddrFault, gddrFault);
+              gddrUploadedActive = gddrState.active;
+            }
+            if (faultSeedDirty) {
+              if (uFaultSeed) gl.uniform1ui(uFaultSeed, faultSeed);
+              faultSeedDirty = false;
+            }
+            // Stable compact upload mirrors (ascending original slot order preserves exact first-match overlap precedence)
             if (nanDirty) {
-              if (uNanTiles) gl.uniform4fv(uNanTiles, shyMode ? ZERO_NAN : nanTiles);
+              let nCnt = 0;
+              if (!shyMode) {
+                for (let i = 0; i < MAX_NAN; i++) {
+                  const o = i * 4;
+                  if (nanTiles[o + 3] > 0.5) {
+                    const d = nCnt * 4;
+                    activeNan[d] = nanTiles[o];
+                    activeNan[d + 1] = nanTiles[o + 1];
+                    activeNan[d + 2] = nanTiles[o + 2];
+                    activeNan[d + 3] = nanTiles[o + 3];
+                    nCnt++;
+                  }
+                }
+              }
+              activeNanCount = nCnt;
+              if (uNanTiles) gl.uniform4fv(uNanTiles, nCnt > 0 ? activeNan : ZERO_NAN);
               nanDirty = false;
+              countsDirty = true;
             }
             if (scarsDirty) {
-              if (uScars) gl.uniform4fv(uScars, shyMode ? ZERO_SCARS : scarRects);
-              if (uScarMeta) gl.uniform2uiv(uScarMeta, scarMeta);
+              let sCnt = 0;
+              if (!shyMode) {
+                for (let i = 0; i < MAX_SCARS; i++) {
+                  const o = i * 4;
+                  if (scarRects[o + 2] > 0) {
+                    const d = sCnt * 4;
+                    activeScars[d] = scarRects[o];
+                    activeScars[d + 1] = scarRects[o + 1];
+                    activeScars[d + 2] = scarRects[o + 2];
+                    activeScars[d + 3] = scarRects[o + 3];
+                    activeScarMeta[sCnt * 2] = scarMeta[i * 2];
+                    activeScarMeta[sCnt * 2 + 1] = scarMeta[i * 2 + 1];
+                    sCnt++;
+                  }
+                }
+              }
+              activeScarCount = sCnt;
+              if (uScars) gl.uniform4fv(uScars, sCnt > 0 ? activeScars : ZERO_SCARS);
+              if (uScarMeta) gl.uniform2uiv(uScarMeta, activeScarMeta);
               scarsDirty = false;
+              countsDirty = true;
             }
             if (badDirty) {
               if (uBad) gl.uniform4uiv(uBad, shyMode ? ZERO_BAD : badData);
               badDirty = false;
+              countsDirty = true;
             }
-            if (uRot) gl.uniform1f(uRot, rotVal);
-            if (uRotVis) gl.uniform1f(uRotVis, shyMode ? 0 : rotVal);
-            if (uTime) gl.uniform1f(uTime, (now - startTime) * 0.001);
+            const effBad = shyMode ? 0 : badCount;
+            if (countsDirty || countsData[0] !== effBad || countsData[1] !== activeScarCount ||
+                countsData[2] !== activeNanCount || countsData[3] !== slideMask) {
+              countsData[0] = effBad;
+              countsData[1] = activeScarCount;
+              countsData[2] = activeNanCount;
+              countsData[3] = slideMask;
+              if (uCounts) gl.uniform4uiv(uCounts, countsData);
+              countsDirty = false;
+            }
+            if (rotVisDirty) {
+              if (uRotVis) gl.uniform1f(uRotVis, shyMode ? 0 : rotVal);
+              if (uSwellRange) gl.uniform2fv(uSwellRange, swellRange);
+              if (uFaultRates) gl.uniform4uiv(uFaultRates, faultRates);
+              rotVisDirty = false;
+            }
+            if (uTime) gl.uniform1f(uTime, timeSecF32);
             gl.uniform1uiv(uBankSeeds, upBankSeeds);
             gl.drawArrays(gl.TRIANGLES, 0, 3);
           },
@@ -2837,17 +3160,35 @@
         const src = new Uint32Array(snap.data.buffer);
         item.cleanPixels.set(src);
         item.eroded = 0;
-        const opaque = [];
+        const w = glyph.width;
+        const h = glyph.height;
+        let count = 0;
         for (let i = 0; i < src.length; i++) {
-          if ((src[i] >>> 24) >= 128) opaque.push(i);
+          if ((src[i] >>> 24) >= 128) count++;
+        }
+        const opaque = new Uint32Array(count);
+        const oxArr = new Uint16Array(count);
+        const oyArr = new Uint16Array(count);
+        const ablN = new Float32Array(count);
+        let k = 0;
+        for (let y = 0; y < h; y++) {
+          const row = y * w;
+          for (let x = 0; x < w; x++) {
+            const idx = row + x;
+            if ((src[idx] >>> 24) >= 128) {
+              opaque[k] = idx;
+              oxArr[k] = x;
+              oyArr[k] = y;
+              let hh = (idx * 2654435761) >>> 0;
+              hh = Math.imul(hh ^ (hh >>> 16), 0x85ebca6b) >>> 0;
+              ablN[k] = (hh >>> 8) / 16777216;
+              k++;
+            }
+          }
         }
         item.opaqueIdx = opaque;
-        const ablN = new Float32Array(opaque.length);
-        for (let k = 0; k < opaque.length; k++) {
-          let h = (opaque[k] * 2654435761) >>> 0;
-          h = Math.imul(h ^ (h >>> 16), 0x85ebca6b) >>> 0;
-          ablN[k] = (h >>> 8) / 16777216;
-        }
+        item.opaqueX = oxArr;
+        item.opaqueY = oyArr;
         item.ablateNoise = ablN;
         if (item.scatter || (item.staleBlocks && item.staleBlocks.length)) {
           applyScatter(item, 0);
@@ -2883,8 +3224,10 @@
 
           const fx = item.flowX;
           const fy = item.flowY;
-          const phase = item.flowPhase;
+          const phaseOff = item.flowPhase * 0.032;
           const opaque = item.opaqueIdx;
+          const oxArr = item.opaqueX;
+          const oyArr = item.opaqueY;
           const noiseArr = item.ablateNoise;
           const invW = 1 / Math.max(1, w);
           const invH = 1 / Math.max(1, h);
@@ -2896,8 +3239,8 @@
             const a = px >>> 24;
             if (a === 0) continue;
 
-            const x = idx % w;
-            const y = (idx / w) | 0;
+            const x = oxArr[k];
+            const y = oyArr[k];
             // Leading/windward edge along (fx, fy) ablates first; core spine stays intact
             const u = (x * invW - 0.5) * fx + (y * invH - 0.5) * fy + 0.5;
             const thr = 0.14 + (1 - Math.max(0, Math.min(1, u))) * 0.56 + noiseArr[k] * 0.52;
@@ -2906,7 +3249,7 @@
             // Gradually strip pixel from letter edge and stream it downstream along movement
             dst[idx] = 0;
             const excess = Math.min(1, (ablate - thr) / Math.max(0.12, 1 - thr));
-            const rawCycle = (phase * 0.032 + noiseArr[k] * 4.13) % 1;
+            const rawCycle = (phaseOff + noiseArr[k] * 4.13) % 1;
             const cycle = rawCycle < 0 ? rawCycle + 1 : rawCycle;
             const dist = cycle * (2 + excess * maxDrift);
             const perp = (noiseArr[k] - 0.5) * 2.6 * cycle;
@@ -2945,7 +3288,6 @@
         ctx.globalAlpha = kind === 'emoji'
           ? 0.14 + rotTex * 0.36
           : 0.05 + rotTex * 0.20 + ablate * 0.10;
-        ctx.imageSmoothingEnabled = false;
         ctx.drawImage(glyphTile, sx, sy, sw, sh, 0, 0, dw, dh);
         if ((kind === 'emoji' || effect !== 1) && (rotTex > 0.06 || ablate > 0.02)) {
           ctx.globalCompositeOperation = 'destination-out';
@@ -3171,6 +3513,7 @@
             if (ctx && glyphCtx) {
               display.width = glyph.width = w;
               display.height = glyph.height = h;
+              ctx.imageSmoothingEnabled = false;
               display.className = isEmoji ? 'glitch-char glitch-emoji' : 'glitch-char';
               if (isEmoji) {
                 display.style.width = `${w / fontSize}em`;
@@ -3316,25 +3659,25 @@
       const MAX_GLITCH_HISTORY = 18;
 
       function applyGlyphTransform(item, flip, jx, jy) {
-        const dx = (item.dragX || 0) + (item.shearX || 0) + (item.driftX || 0);
-        const dy = (item.dragY || 0) + (item.shearY || 0) + (item.driftY || 0);
-        const tx = jx + dx;
-        const ty = jy + dy;
-        if (flip === item.flip && jx === item.jx && jy === item.jy &&
-            tx === item.lastTx && ty === item.lastTy) return;
+        const tx = jx + (item.dragX || 0) + (item.shearX || 0) + (item.driftX || 0);
+        const ty = jy + (item.dragY || 0) + (item.shearY || 0) + (item.driftY || 0);
         item.flip = flip;
         item.jx = jx;
         item.jy = jy;
-        item.lastTx = tx;
-        item.lastTy = ty;
-        if (!flip && Math.abs(tx) < 0.05 && Math.abs(ty) < 0.05) {
-          item.el.style.transform = '';
-        } else {
-          const t = [];
-          if (Math.abs(tx) >= 0.05 || Math.abs(ty) >= 0.05) t.push(`translate(${tx.toFixed(1)}px,${ty.toFixed(1)}px)`);
-          if (flip === 1) t.push('scaleX(-1)');
-          else if (flip === 2) t.push('scaleY(-1)');
-          item.el.style.transform = t.join(' ');
+        const hasMove = Math.abs(tx) >= 0.05 || Math.abs(ty) >= 0.05;
+        let nextStr = '';
+        if (hasMove) {
+          nextStr = `translate(${tx.toFixed(1)}px,${ty.toFixed(1)}px)`;
+          if (flip === 1) nextStr += ' scaleX(-1)';
+          else if (flip === 2) nextStr += ' scaleY(-1)';
+        } else if (flip === 1) {
+          nextStr = 'scaleX(-1)';
+        } else if (flip === 2) {
+          nextStr = 'scaleY(-1)';
+        }
+        if (nextStr !== item.lastTransform) {
+          item.lastTransform = nextStr;
+          item.el.style.transform = nextStr;
         }
       }
 
@@ -3766,9 +4109,15 @@
         }
       }
 
+      let lastContentTransform = '';
+      let rafId = 0;
+
       function snapInnocent(now) {
-        content.style.visibility = '';
-        content.style.transform = '';
+        if (content.style.visibility) content.style.visibility = '';
+        if (lastContentTransform) {
+          lastContentTransform = '';
+          content.style.transform = '';
+        }
         if (activeScarSpace) {
           activeScarSpace.classList.remove('scarred');
           activeScarSpace = null;
@@ -3868,7 +4217,7 @@
       resizeNoise();
       window.addEventListener('resize', () => {
         needsResize = true;
-        if (reducedMotion) requestAnimationFrame(frame);
+        if (reducedMotion) scheduleFrame();
         clearTimeout(resizeRasterTimer);
         resizeRasterTimer = setTimeout(() => {
           const fs = currentHeadFontSize();
@@ -3895,7 +4244,7 @@
           } else {
             if (noise) noise.setShy(false);
             lastFrameNow = 0;
-            requestAnimationFrame(frame);
+            scheduleFrame();
           }
         });
       }
@@ -4379,8 +4728,10 @@
       function loadGhostImage(fname) {
         let rec = ghostCache.get(fname);
         if (rec) {
-          ghostCache.delete(fname);
-          ghostCache.set(fname, rec);
+          if (rec.ready) {
+            ghostCache.delete(fname);
+            ghostCache.set(fname, rec);
+          }
           return rec;
         }
         const img = new Image();
@@ -4591,8 +4942,12 @@
       }
       let lastGlobalTick = -Infinity;
       let lastFrameNow = 0;
+      function scheduleFrame() {
+        if (!rafId) rafId = requestAnimationFrame(frame);
+      }
 
       function frame(now) {
+        rafId = 0;
         if (reducedMotion) {
           if (needsResize) {
             needsResize = false;
@@ -4619,11 +4974,14 @@
         }
         if (noise) noise.setShy(shy);
         if (shy) {
-          content.style.visibility = '';
-          content.style.transform = '';
+          if (content.style.visibility) content.style.visibility = '';
+          if (lastContentTransform) {
+            lastContentTransform = '';
+            content.style.transform = '';
+          }
           stepGhost(now);
           if (noise) noise.draw(now, didResize);
-          requestAnimationFrame(frame);
+          scheduleFrame();
           return;
         }
         if (now - lastGlobalTick >= 100) {
@@ -4640,15 +4998,18 @@
         } else if (content.style.visibility === 'hidden') {
           content.style.visibility = '';
         }
+        let nextContentTransform = '';
         if (fault && fault.pingPong && tdrPhase === 0) {
           const px = ((fault.pingStep % 3) - 0.5) * 1.5;
           const py = (fault.pingStep & 1) ? -0.75 : 0.75;
-          content.style.transform = `translate3d(${px.toFixed(2)}px, ${py.toFixed(2)}px, 0)`;
+          nextContentTransform = `translate3d(${px.toFixed(2)}px, ${py.toFixed(2)}px, 0)`;
         } else if (fault && Math.abs(fault.strideSlope) > 0.001 && tdrPhase === 0) {
           const deg = Math.max(-5.5, Math.min(5.5, fault.strideSlope * 18));
-          content.style.transform = `skewX(${deg.toFixed(2)}deg)`;
-        } else if (content.style.transform) {
-          content.style.transform = '';
+          nextContentTransform = `skewX(${deg.toFixed(2)}deg)`;
+        }
+        if (nextContentTransform !== lastContentTransform) {
+          lastContentTransform = nextContentTransform;
+          content.style.transform = nextContentTransform;
         }
 
         const busStalled = !!(noise && (noise.isBusStalled(now) || tdrPhase === 1 || tdrPhase === 2 || (fault && fault.pingPong)));
@@ -4766,10 +5127,10 @@
           }
         }
 
-        requestAnimationFrame(frame);
+        scheduleFrame();
       }
 
-      requestAnimationFrame(frame);
+      scheduleFrame();
     })();
   </script>
 </body>
